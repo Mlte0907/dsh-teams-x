@@ -9,7 +9,6 @@
  *
  * @module dsh-teams-x/message-source
  */
-import type { ContextFormed } from '@deepseek-ai/dsh-llm';
 /** Attribution for a member report delivered into the captain's next step. */
 export declare const TEAMS_X_RELAY_SOURCE: {
     readonly kind: "dsh-teams-x";

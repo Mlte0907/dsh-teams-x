@@ -28,7 +28,7 @@
   "license": "MIT",
   "engines": {
     "node": "^22.19.0 || >=24",
-    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+    "dsh": ">=0.2.3-alpha.3 <0.4.0-0"
   },
   "publishConfig": {
     "access": "public"
@@ -51,16 +51,17 @@
     }
   },
   "scripts": {
-    "build": "node scripts/clean-build.mjs && tsc -p tsconfig.json && tsc -p tsconfig.client.json && tsdown",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build": "node scripts/build.mjs",
+    "typecheck": "node ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit && node ./node_modules/typescript/bin/tsc -p tsconfig.client.json --noEmit",
     "smoke:client": "node --import ./scripts/register-css-stub.mjs scripts/client-smoke.mjs",
-    "verify:flow": "node --experimental-strip-types scripts/verify-flow.mjs",
-    "icons": "node --experimental-strip-types scripts/export-icons.mjs",
-    "verify:icons": "node --experimental-strip-types scripts/export-icons.mjs --check",
-    "verify:version": "node --experimental-strip-types scripts/verify-version.mjs",
-    "prepublishOnly": "pnpm build && pnpm smoke:client && node scripts/prepublish-guard.mjs",
+    "verify:flow": "node scripts/verify-flow.mjs",
+    "icons": "node scripts/export-icons.mjs",
+    "verify:icons": "node scripts/export-icons.mjs --check",
+    "verify:version": "node scripts/verify-version.mjs",
+    "test:functional": "node --import ./scripts/register-host-resolver.mjs scripts/full-functional-test.mjs",
+    "prepublishOnly": "npm run build && npm run verify:version && npm run smoke:client && node scripts/prepublish-guard.mjs",
     "postinstall": "node scripts/postinstall-check.mjs",
-    "verify": "pnpm typecheck && pnpm build && pnpm verify:version && pnpm smoke:client && pnpm verify:flow && node scripts/full-functional-test.mjs && pnpm verify:icons"
+    "verify": "npm run typecheck && npm run build && npm run verify:version && npm run verify:flow && npm run verify:icons && npm run test:functional"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.2.0",
@@ -135,35 +136,14 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "link:./deepseek-harness/vendor/cordis",
-    "@deepseek-ai/dsh-agent": "link:./deepseek-harness/packages/core/agent",
-    "@deepseek-ai/dsh-api-session-controller": "link:./deepseek-harness/packages/api/session-controller",
-    "@deepseek-ai/dsh-client-connection": "link:./deepseek-harness/packages/client/connection",
-    "@deepseek-ai/dsh-client-locale": "link:./deepseek-harness/packages/client/locale",
-    "@deepseek-ai/dsh-client-ui-chat": "link:./deepseek-harness/packages/client/ui-chat",
-    "@deepseek-ai/dsh-client-ui-commands": "link:./deepseek-harness/packages/client/ui-commands",
-    "@deepseek-ai/dsh-client-ui-conversation": "link:./deepseek-harness/packages/client/ui-conversation",
-    "@deepseek-ai/dsh-client-ui-layout": "link:./deepseek-harness/packages/client/ui-layout",
-    "@deepseek-ai/dsh-client-ui-renderer": "link:./deepseek-harness/packages/client/ui-renderer",
-    "@deepseek-ai/dsh-client-ui-session": "link:./deepseek-harness/packages/client/ui-session",
-    "@deepseek-ai/dsh-client-ui-sidebar": "link:./deepseek-harness/packages/client/ui-sidebar",
-    "@deepseek-ai/dsh-client-ui-sidebar-right": "link:./deepseek-harness/packages/client/ui-sidebar-right",
-    "@deepseek-ai/dsh-client-ui-slots": "link:./deepseek-harness/packages/client/ui-slots",
-    "@deepseek-ai/dsh-client-ui-workspace": "link:./deepseek-harness/packages/client/ui-workspace",
-    "@deepseek-ai/dsh-llm": "link:./deepseek-harness/packages/llm/llm",
-    "@deepseek-ai/dsh-session": "link:./deepseek-harness/packages/core/session",
-    "@deepseek-ai/dsh-subagent": "link:./deepseek-harness/packages/subagent/subagent",
-    "@deepseek-ai/dsh-system-prompt": "link:./deepseek-harness/packages/core/system-prompt",
-    "@deepseek-ai/dsh-tools": "link:./deepseek-harness/packages/core/tools",
-    "@deepseek-ai/dsh-workspace": "link:./deepseek-harness/packages/workspace/workspace",
-    "@deepseek-ai/schemastery": "link:./deepseek-harness/vendor/schemastery",
-    "@types/node": "^24.13.3",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@types/node": "^22.15.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "^18.3.7",
+    "esbuild": "^0.28.2",
     "lightningcss": "^1.33.0",
-    "react": "^18.2.0",
+    "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tsdown": "0.22.2",
     "typescript": "^5.9.3"
   }
 }

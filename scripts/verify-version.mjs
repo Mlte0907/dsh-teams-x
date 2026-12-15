@@ -70,8 +70,8 @@ check('source carries no version literal', semvers(read('src/client/version.ts')
 // the English panel title once, so it is checked, not assumed.
 for (const key of ['tab', 'panel.title']) {
   const escaped = key.replace('.', '\\.')
-  const versioned = [...bundle.matchAll(new RegExp(`"${escaped}":\\s*"([^"]*)"`, 'g'))].map((match) => match[1])
-  const plain = [...bundle.matchAll(new RegExp(`"${escaped}\\.plain":\\s*"([^"]*)"`, 'g'))].map((match) => match[1])
+  const versioned = [...bundle.matchAll(new RegExp(`(?:^|[,{\\s])(?:"${escaped}"|${escaped}):\\s*"([^"]*)"`, 'g'))].map((match) => match[1])
+  const plain = [...bundle.matchAll(new RegExp(`(?:^|[,{\\s])(?:"${escaped}\\.plain"|${escaped}\\.plain):\\s*"([^"]*)"`, 'g'))].map((match) => match[1])
   check(`"${key}" templates carry {version}`, versioned.length > 0 && versioned.every((text) => text.includes('{version}')),
     versioned.map((text) => JSON.stringify(text)).join(' ') || 'no template found')
   check(`"${key}.plain" twins exist, one per language, without {version}`,

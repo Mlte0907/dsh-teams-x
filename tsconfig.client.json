@@ -5,6 +5,6 @@
     "jsx": "react-jsx",
     "types": []
   },
-  "include": ["src/client", "src/snapshot-types.ts", "src/types.ts", "src/event-types.ts"],
+  "include": ["src/client", "src/snapshot-types.ts", "src/types.ts", "src/event-types.ts", "src/host-types.d.ts"],
   "exclude": []
 }

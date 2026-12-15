@@ -16,10 +16,16 @@ const outDir = join(root, 'assets', 'icons')
 
 let ICONS
 try {
-  const mod = await import(join(root, 'src', 'client', 'icon-data.ts'))
+  const sourcePath = process.features?.typescript
+    ? join(root, 'src', 'client', 'icon-data.ts')
+    : join(root, 'lib', 'client', 'icon-data.js')
+  if (!process.features?.typescript) {
+    console.log('[dsh-teams-x] Node TS stripping unavailable; loading compiled lib/client/icon-data.js')
+  }
+  const mod = await import(sourcePath)
   ICONS = mod.ICONS ?? { ...mod.ICONS_ROLES, ...mod.ICONS }
 } catch (error) {
-  console.error('[dsh-teams-x] failed to load icon-data.ts (need Node ≥22.6):', error.message)
+  console.error('[dsh-teams-x] failed to load icon-data:', error.message)
   process.exit(1)
 }
 

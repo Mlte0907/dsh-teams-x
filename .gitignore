@@ -10,3 +10,5 @@ HANDOFF.md
 
 # TeamsX 运行时状态（团队快照/信箱/归档），不入库
 .teams-x/
+.lib-staging/
+.lib-old/
