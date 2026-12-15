@@ -15,11 +15,10 @@ import type { CSSProperties, ReactElement } from 'react'
 import type { TeamActivityMember, TeamActivitySnapshot, TeamActivityTask } from '../snapshot-types.ts'
 import type { TeamsXLocaleKey } from './locale-keys.ts'
 import type { Translate } from './format.ts'
-import { formatElapsed, formatTokens } from './format.ts'
+import { countTasks, formatElapsed, formatTokens } from './format.ts'
 import { haltTeam, pauseMember } from './api.ts'
 import { PlanReviewBar } from './plan-review.tsx'
 import { StagedPlanEditor } from './StagedPlanEditor.tsx'
-import { countTasks } from './progress-ring.tsx'
 import { beatActivity, useLiveBeats, type LiveBeat } from './live-activity.ts'
 import { memberInk, memberSigil } from './member-identity.ts'
 import { applyStreamFilter, buildStreamEntries, TimelineStream, type StreamFilter } from './timeline-stream.tsx'
@@ -286,11 +285,20 @@ function MemberChip({ member, team, t, openMember, readOnly, beat }: {
       ) : (
         <span className={css.memberChipName} title={`${member.name} · ${t(stateKey)}`}>{member.name}</span>
       )}
+      {member.context === 'fork' && (
+        <span className={css.memberContextTag} title={t('member.context.fork')}>fork</span>
+      )}
       <span className={css.memberChipPop} data-open={infoOpen === true || undefined} role='status'>
         <span className={css.taskPopRow}>
           <span className={css.taskPopKey}>{t('member.model')}</span>
           <span>{pauseError ?? member.model}</span>
         </span>
+        {member.context !== undefined && (
+          <span className={css.taskPopRow}>
+            <span className={css.taskPopKey}>{t('member.context')}</span>
+            <span>{member.context === 'fork' ? t('member.context.fork') : 'fresh'}</span>
+          </span>
+        )}
         <span className={css.taskPopRow}>
           <span className={css.taskPopKey}>{t('member.tokensTitle')}</span>
           <span>
@@ -409,6 +417,14 @@ export function TeamCard({ team, t, openMember, readOnly, onSaved }: TeamCardPro
               </span>
             </span>
             {tokens !== undefined && <TokenViz tokens={tokens} />}
+            {(team.memoryHintsCount ?? 0) > 0 && (
+              <span className={css.headStat} data-memory-hints>
+                <span className={css.sl}>
+                  <b>{team.memoryHintsCount}</b>
+                  <i>{t('team.memoryHints')}</i>
+                </span>
+              </span>
+            )}
           </>
         ) : (
           <>
@@ -424,6 +440,14 @@ export function TeamCard({ team, t, openMember, readOnly, onSaved }: TeamCardPro
                 <i>{t('editor.tasks')}</i>
               </span>
             </span>
+            {(team.memoryHintsCount ?? 0) > 0 && (
+              <span className={css.headStat} data-memory-hints>
+                <span className={css.sl}>
+                  <b>{team.memoryHintsCount}</b>
+                  <i>{t('team.memoryHints')}</i>
+                </span>
+              </span>
+            )}
           </>
         )}
       </div>

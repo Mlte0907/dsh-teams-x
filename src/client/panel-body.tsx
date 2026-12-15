@@ -11,18 +11,21 @@ import type { ReactElement } from 'react'
 import type { TeamActivitySnapshot } from '../snapshot-types.ts'
 import type { PanelTranslate, Translate } from './format.ts'
 import { makeT } from './format.ts'
-import { fetchTeams } from './api.ts'
+import {
+  DISCOVERY_INTERVAL_MS,
+  POLL_INTERVAL_MS,
+  fetchTeams,
+  refreshLiveTeams,
+  subscribeLiveTeams,
+} from './api.ts'
 import { sameTeamsSnapshots } from './snapshot-compare.ts'
 import { TeamCard, type OpenMember } from './team-card.tsx'
 import css from './ActivityPanel.module.css'
 import { GlyphClose, GlyphRefresh, TeamsXLogo } from './icons.ts'
 import { versionedTitle } from './version.ts'
 
-/** Poll cadence for the live view. */
-export const POLL_INTERVAL_MS = 4_000
-/** Collapsed discovery cadence: slow, but fast enough to notice a team the
- * session creates after this badge mounted. */
-export const DISCOVERY_INTERVAL_MS = 10_000
+// Re-exported for historical ActivityPanel consumers.
+export { POLL_INTERVAL_MS, DISCOVERY_INTERVAL_MS }
 
 /** Props the shared activity body needs from whichever host renders it. */
 export interface TeamsXPanelBodyProps {
@@ -40,28 +43,15 @@ export interface TeamsXPanelBodyProps {
 }
 
 /**
- * Fetch team snapshots. `live` mode polls (slow cadence when collapsed,
- * fast when expanded); `archive` mode fetches once on mount and on
+ * Fetch team snapshots. `live` mode shares a single polling subscription across
+ * all mounted badges/tabs; `archive` mode fetches once on mount and on
  * explicit reload only (static historical data, no auto-refresh).
- *
- * 静默轮询（quiet polling）: a tick whose payload would render identically
- * commits no state — same reference in, no re-render, control states stay
- * put. When a poll fails, the last-known-good list stays on screen and the
- * panel flips to `stale` (a quiet note, not an error wall); the error box is
- * reserved for "nothing to show at all". `busy` is the manual-reload spinner
- * only — background ticks are invisible unless data changed.
  */
 export function useTeamData(expanded: boolean, viewMode: 'live' | 'archive'): {
   teams: TeamActivitySnapshot[]
   error?: string
   stale: boolean
   busy: boolean
-  /**
-   * Whether a read has completed at least once. Before it, "no teams" means
-   * "nothing loaded yet" — the panel's own console is empty, not a session
-   * without a team — which is what a 0 → N team-start trigger needs to tell
-   * apart from a fresh page load.
-   */
   read: boolean
   reload: () => void
 } {
@@ -71,19 +61,25 @@ export function useTeamData(expanded: boolean, viewMode: 'live' | 'archive'): {
   const [busy, setBusy] = useState(false)
   const [read, setRead] = useState(false)
   const [tick, setTick] = useState(0)
-  // Once this session is known to host teams, the collapsed badge graduates
-  // from the slow discovery cadence to the fast one — its working state (and
-  // the badge breath) must light up within a poll, not two.
-  const [fast, setFast] = useState(false)
 
   useEffect(() => {
+    if (viewMode !== 'live') return
+    return subscribeLiveTeams((state) => {
+      setTeams(state.teams)
+      setError(state.error)
+      setStale(state.stale)
+      setRead(state.read)
+    }, { fast: expanded })
+  }, [expanded, viewMode])
+
+  useEffect(() => {
+    if (viewMode !== 'archive') return
     let disposed = false
     const load = async (): Promise<void> => {
       try {
-        const data = await fetchTeams(viewMode)
+        const data = await fetchTeams('archive')
         if (disposed) return
         setTeams((prev) => (sameTeamsSnapshots(prev, data) ? prev : data))
-        setFast(data.length > 0)
         setRead(true)
         setError(undefined)
         setStale(false)
@@ -96,22 +92,17 @@ export function useTeamData(expanded: boolean, viewMode: 'live' | 'archive'): {
       }
     }
     void load()
-    if (viewMode === 'archive') {
-      // Static historical data — fetch once, then only on explicit reload.
-      return () => { disposed = true }
-    }
-    const interval = expanded || fast ? POLL_INTERVAL_MS : DISCOVERY_INTERVAL_MS
-    const timer = window.setInterval(() => { void load() }, interval)
-    return () => {
-      disposed = true
-      window.clearInterval(timer)
-    }
-  }, [expanded, viewMode, tick, fast])
+    return () => { disposed = true }
+  }, [viewMode, tick])
 
   const reload = useCallback(() => {
     setBusy(true)
+    if (viewMode === 'live') {
+      void refreshLiveTeams().finally(() => { setBusy(false) })
+      return
+    }
     setTick((value) => value + 1)
-  }, [])
+  }, [viewMode])
 
   return { teams, error, stale, busy, read, reload }
 }

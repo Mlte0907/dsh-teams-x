@@ -364,4 +364,53 @@ if (beatActivity('idle', undefined, now) !== 'idle') {
 }
 console.log('live-activity: beat authority model (PASS)')
 
+// ── M4: TeamCard SSR surfaces v2 fork context + memoryHintsCount ──
+const { TeamCard } = await import('../lib/client/team-card.js')
+const v2TeamHtml = renderToString(React.createElement(TeamCard, {
+  team: {
+    workspace: 'ws',
+    teamId: 'v2-ui',
+    name: 'v2-ui',
+    captainSessionId: 'cap-1',
+    phase: 'running',
+    memoryHintsCount: 3,
+    members: [{
+      id: 'child-1',
+      name: 'researcher',
+      role: 'researcher',
+      context: 'fork',
+      provider: 'ds',
+      model: 'm',
+      status: 'idle',
+      activity: 'idle',
+      progress: 0,
+      done: 0,
+      total: 1,
+      currentTask: '',
+      unread: 0,
+    }],
+    tasks: [{
+      id: 't1',
+      subject: 'Check fork & hints',
+      description: '',
+      status: 'pending',
+      state: 'open',
+      assignee: 'researcher',
+      model: 'm',
+      dependencies: [],
+      depth: 0,
+    }],
+    messageCount: 0,
+    captainInbox: [],
+    operations: [],
+  },
+  t,
+  openMember: () => {},
+  onSaved: () => {},
+}))
+if (!v2TeamHtml.includes('>fork<') || !v2TeamHtml.includes('team.memoryHints')) {
+  throw new Error('TeamCard SSR missing v2 fork context tag or memoryHints stat')
+}
+console.log('team-card v2 SSR: fork context tag + memoryHints stat (PASS)')
+
 console.log('client bundle smoke test: PASS (load + apply + render)')

@@ -48,12 +48,11 @@ import { isSheetOpen, onSheetOpen } from './sheet-visibility.ts'
 export type OpenMember = (parentId: TeamActivitySnapshot['captainSessionId'], childId: string) => void
 
 /**
- * Reveal the TeamsX tab in the right Sidebar. The plugin shell hands this to
- * the header badge, which calls it once when a team starts for its session; a
- * no-op while no seat serves the column (an older host, or a refused
- * registration).
+ * Reveal the TeamsX tab in the right Sidebar. Returns `true` when the native
+ * sidebar column accepted the open request, or `false` on older/minimal hosts
+ * so callers can fall back to the floating header panel.
  */
-export type OpenSidebarTab = () => void
+export type OpenSidebarTab = () => boolean
 
 /**
  * The right column's face, reached structurally: the open needs three of the
@@ -150,13 +149,13 @@ function makeTabTitle(t: PanelTranslate): () => ReactElement {
  */
 function registerSidebarTab(ctx: ClientContext, openMember: OpenMember, t: PanelTranslate): OpenSidebarTab {
   const translate = makeT(t)
-  const reveal = (): void => {
+  const reveal = (): boolean => {
     // Resolved per call rather than captured: the column's face binds (and
     // rebinds, on a plugin reload) independently of this registration, and a
     // host without that seat simply has no column to open.
     const column = (ctx as unknown as { get?: (name: string) => unknown })
       .get?.('sidebarRight') as SidebarColumnFace | undefined
-    if (column === undefined || typeof column.openTab !== 'function') return
+    if (column === undefined || typeof column.openTab !== 'function') return false
     try {
       // Starting a team is a deliberate act, so this open is ALLOWED to take
       // the column over — that is the point of it: landing the TeamsX tab by
@@ -169,6 +168,7 @@ function registerSidebarTab(ctx: ClientContext, openMember: OpenMember, t: Panel
       const park = window.innerWidth < 768 && column.isExpanded?.() === false
       column.openTab(HOST_KIND)
       if (park) column.toggleExpanded?.()
+      return true
     } catch (error: unknown) {
       // NOT gated on this incarnation's own registration: a hot-replaced
       // plugin can leave the tab type registered by its previous incarnation
@@ -177,6 +177,7 @@ function registerSidebarTab(ctx: ClientContext, openMember: OpenMember, t: Panel
       // here as the registry's own "no tab type is registered" — informative
       // and once per team start, not per poll.
       console.warn('teams-x: could not open the TeamsX tab in the right Sidebar', error)
+      return false
     }
   }
   ctx.inject(['sidebarRightTabs'], (injected) => {
@@ -237,7 +238,7 @@ export function registerPanelHosts(ctx: ClientContext, openMember: OpenMember): 
   const locale = ctx.locale as { bind?: (namespace: string) => PanelTranslate }
   if (typeof locale.bind !== 'function') {
     console.warn('teams-x: locale.bind unavailable; the right Sidebar tab is disabled')
-    return () => {}
+    return () => false
   }
   const t = locale.bind(TEAMSX_LOCALE_NAMESPACE)
   return registerSidebarTab(ctx, openMember, t)

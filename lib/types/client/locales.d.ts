@@ -11,7 +11,6 @@ export declare const zh: {
     'panel.title': string;
     'panel.title.plain': string;
     'panel.empty': string;
-    'panel.pickSession': string;
     'panel.refresh': string;
     'panel.close': string;
     'panel.live': string;
@@ -30,6 +29,7 @@ export declare const zh: {
     'team.members': string;
     'team.tasks': string;
     'team.done': string;
+    'team.memoryHints': string;
     'team.stop': string;
     'team.stopConfirm': string;
     'team.stopCancel': string;
@@ -43,11 +43,9 @@ export declare const zh: {
     'plan.discard': string;
     'plan.discardConfirm': string;
     'plan.notRunnable': string;
-    'plan.review': string;
     'editor.open': string;
     'editor.members': string;
     'editor.tasks': string;
-    'editor.name': string;
     'editor.role': string;
     'editor.provider': string;
     'editor.model': string;
@@ -64,12 +62,10 @@ export declare const zh: {
     'editor.subjectRequired': string;
     'card.phase.deleted': string;
     'card.more': string;
-    'format.listSeparator': string;
     'member.state.idle': string;
     'member.state.working': string;
     'member.state.removed': string;
     'member.state.unknown': string;
-    'member.state.unspawned': string;
     'member.unread': string;
     'member.progress': string;
     'member.pause': string;
@@ -98,7 +94,6 @@ export declare const zh: {
     'task.depth': string;
     'task.decomposing': string;
     'task.depsNote': string;
-    'task.cancelledDep': string;
     'task.roundTitle': string;
     'task.sourceTitle': string;
     'task.takenTitle': string;
@@ -110,6 +105,8 @@ export declare const zh: {
     'member.tokensTitle': string;
     'member.info': string;
     'member.model': string;
+    'member.context': string;
+    'member.context.fork': string;
     'ticker.aria': string;
     'now.title': string;
     'now.hint': string;
@@ -117,7 +114,6 @@ export declare const zh: {
     'stream.filter.task': string;
     'stream.filter.msg': string;
     'stream.filter.member': string;
-    'stream.msgUnread': string;
     'stream.count': string;
     'stream.older': string;
     'stream.empty': string;
@@ -158,10 +154,6 @@ export declare const zh: {
     'op.stranded-captain-task-requeued': string;
     'op.stall-parked-notify': string;
     'op.stall-running-notify': string;
-    'inbox.title': string;
-    'section.tasks': string;
-    'inbox.empty': string;
-    'inbox.more': string;
     'role.lead': string;
     'role.researcher': string;
     'role.engineer': string;

@@ -73,18 +73,9 @@ function useIsNarrow(): boolean {
 }
 
 /**
- * Place the expanded panel flush against the LEFT sidebar's right edge —
- * the user-facing anchor is the sidebar, not the mid-header badge — and
- * cleared below the session tab bar. Placement runs ONCE on open (plus on
- * resize): no periodic re-probing, so the panel never visibly jumps after
- * settling.
- *
- * (2026-09-12) Horizontal anchor history: badge right edge, then badge left
- * edge. (2026-09-13, user direction) The panel docks next to the host's left
- * sidebar column (`[class*="sidebarCol"]`, the hashed-suffix local name
- * survives host rebuilds) with a 10px gap, falling back to the session tab
- * strip's left edge and finally the badge — with a viewport clamp for narrow
- * desktops.
+ * Fallback placement for the portal dropdown when the host has no right Sidebar
+ * (or on narrow viewports where it opens as a sheet). Anchors below the header
+ * badge and clamps strictly inside the viewport.
  */
 function usePanelPlacement(
   badgeRef: RefObject<HTMLElement | null>,
@@ -98,42 +89,15 @@ function usePanelPlacement(
       const badge = badgeRef.current
       if (badge === null) return
       const rect = badge.getBoundingClientRect()
-      // Clear the session tab strip ("对话/轨迹/…") as the user asked: anchor
-      // under whichever is lower — the badge or the tab bar.
-      const tablist = document.querySelector('[role="tablist"]')
-      const tablistRect = tablist === null ? null : tablist.getBoundingClientRect()
-      const tablistBottom = tablistRect?.bottom ?? 0
-      let top = Math.max(rect.bottom + 6, tablistBottom + 8, 8)
       const maxH = Math.min(window.innerHeight * 0.72, 640)
-      if (top + maxH > window.innerHeight - 8) {
-        top = Math.max(8, window.innerHeight - maxH - 8)
-      }
-      const panel = panelRef.current
-      const width = panel?.getBoundingClientRect().width ?? 0
-      // Dock to the sidebar's right edge; degrade to the main column's left
-      // edge (the tab strip starts there), then to the badge itself.
-      const sidebar = document.querySelector<HTMLElement>('[class*="sidebarCol"]')
-      const sidebarRight = sidebar?.getBoundingClientRect().right
-      let left = (sidebarRight !== undefined ? sidebarRight + 10 : tablistRect?.left ?? rect.left)
-      if (width > 0 && left + width > window.innerWidth - 8) left = window.innerWidth - width - 8
-      left = Math.max(8, left)
+      const top = Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - maxH - 8))
+      const width = panelRef.current?.getBoundingClientRect().width || 420
+      const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
       setPos((prev) => (prev.top === top && prev.left === left ? prev : { top, left }))
     }
     place()
     window.addEventListener('resize', place)
-    let resizeObserver: ResizeObserver | undefined
-    const badgeEl = badgeRef.current
-    if (badgeEl !== null && typeof ResizeObserver !== 'undefined') {
-      const parent = badgeEl.offsetParent
-      if (parent !== null) {
-        resizeObserver = new ResizeObserver(() => place())
-        resizeObserver.observe(parent)
-      }
-    }
-    return () => {
-      window.removeEventListener('resize', place)
-      resizeObserver?.disconnect()
-    }
+    return () => { window.removeEventListener('resize', place) }
   }, [badgeRef, panelRef, expanded])
   return pos
 }
@@ -153,16 +117,19 @@ export function ActivityPanel({ sessionId, t, openMember, openSidebar }: Activit
   const teamsArmedRef = useRef(false)
   const knownTeamsRef = useRef(0)
   const isNarrow = useIsNarrow()
-  // The /teamsx slash command expands this panel for its session.
+  // The /teamsx slash command opens the native right Sidebar on desktop, falling
+  // back to the floating portal sheet when sidebarRight is unavailable.
   useEffect(() => (
     onTeamsXPanelRequest((target) => {
       if (target === sessionId) {
-        setExpanded(true)
+        if (isNarrow || openSidebar?.() !== true) {
+          setExpanded(true)
+        }
         return true
       }
       return false
     })
-  ), [sessionId])
+  ), [sessionId, isNarrow, openSidebar])
   // The badge carries the count only: once expanded, the body polls on its own
   // fast cadence, so this subscription stays on the collapsed schedule.
   const { teams, error, read } = useTeamData(false, 'live')
@@ -281,7 +248,14 @@ export function ActivityPanel({ sessionId, t, openMember, openSidebar }: Activit
       className={css.badgeFab}
       data-expanded={expanded === true || undefined}
       data-busy={runningTasks > 0 || undefined}
-      onClick={() => { setExpanded((value) => !value) }}
+      onClick={() => {
+        if (expanded) {
+          setExpanded(false)
+          return
+        }
+        if (!isNarrow && openSidebar?.() === true) return
+        setExpanded(true)
+      }}
       aria-label={badgeLabel}
       aria-expanded={expanded === true || undefined}
       title={badgeDetail}

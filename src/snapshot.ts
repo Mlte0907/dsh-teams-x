@@ -125,6 +125,7 @@ export async function assembleTeamSnapshot(
       id: member.id,
       name: member.name,
       role: member.role ?? '',
+      ...member.context !== undefined ? { context: member.context } : {},
       provider: member.provider?.trim() ?? '',
       model: member.model?.trim() ?? '',
       status: member.status,
@@ -157,6 +158,7 @@ export async function assembleTeamSnapshot(
       ? { planReviewState: state.planReviewState ?? 'awaiting_review' as const }
       : {},
     ...state.halted === true ? { halted: true } : {},
+    ...(state.memoryHints !== undefined && state.memoryHints.length > 0 ? { memoryHintsCount: state.memoryHints.length } : {}),
     members,
     tasks: tasks.map((task) => ({
       id: task.id,

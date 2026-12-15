@@ -32,12 +32,11 @@ import type { TeamActivitySnapshot } from '../snapshot-types.ts';
 /** Open one member's transcript (wired by the plugin shell). */
 export type OpenMember = (parentId: TeamActivitySnapshot['captainSessionId'], childId: string) => void;
 /**
- * Reveal the TeamsX tab in the right Sidebar. The plugin shell hands this to
- * the header badge, which calls it once when a team starts for its session; a
- * no-op while no seat serves the column (an older host, or a refused
- * registration).
+ * Reveal the TeamsX tab in the right Sidebar. Returns `true` when the native
+ * sidebar column accepted the open request, or `false` on older/minimal hosts
+ * so callers can fall back to the floating header panel.
  */
-export type OpenSidebarTab = () => void;
+export type OpenSidebarTab = () => boolean;
 /** Props the right Sidebar's tab seat delivers: the session and the locale `t`. */
 type TabBodyProps = PropsRuntime<'sidebar.right.pane.tab'> & PropsLocale<'teamsX'> & {
     readonly openMember: OpenMember;

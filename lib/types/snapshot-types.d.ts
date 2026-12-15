@@ -4,7 +4,7 @@
  * program can load this module without pulling in the host graph.
  * @module dsh-teams-x/snapshot-types
  */
-import type { MemberStatus } from './types.ts';
+import type { MemberContextMode, MemberStatus } from './types.ts';
 /**
  * Browser/UI mutations allowed while a plan is waiting for approval.
  * Shared by the host runtime (tools.ts) and the client editor; kept in this
@@ -43,6 +43,7 @@ export interface TeamActivityMember {
     readonly id: string;
     readonly name: string;
     readonly role: string;
+    readonly context?: MemberContextMode;
     readonly provider: string;
     readonly model: string;
     readonly status: MemberStatus;
@@ -105,6 +106,7 @@ export interface TeamActivitySnapshot {
     readonly phase: 'staged' | 'running';
     readonly planReviewState?: 'awaiting_review' | 'awaiting_feedback';
     readonly halted?: boolean;
+    readonly memoryHintsCount?: number;
     readonly members: readonly TeamActivityMember[];
     readonly tasks: readonly TeamActivityTask[];
     /** Unread count across the captain's mailbox and every member's mailbox. */

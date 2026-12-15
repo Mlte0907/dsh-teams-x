@@ -3,6 +3,18 @@
  * @module dsh-teams-x/client/format
  */
 import type { TeamsXLocaleKey } from './locale-keys.ts';
+import type { TeamActivitySnapshot } from '../snapshot-types.ts';
+export interface TaskCounts {
+    readonly completed: number;
+    readonly running: number;
+    readonly failed: number;
+    readonly open: number;
+    readonly cancelled: number;
+    /** Denominator for progress: total minus cancelled. */
+    readonly denom: number;
+}
+/** Group the six task statuses into completed/running/failed/open/cancelled counts. */
+export declare function countTasks(tasks: TeamActivitySnapshot['tasks']): TaskCounts;
 /** Locale formatter supplied by the harness locale service. */
 export type PanelTranslate = (key: TeamsXLocaleKey, params?: Record<string, string | number>) => string;
 /** Interpolate `{key}` params into a locale string. */

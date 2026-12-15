@@ -759,6 +759,16 @@
 }
 button.memberChipName { cursor: pointer; transition: color var(--tx-dur-ctl) var(--tx-ease-out); }
 button.memberChipName:hover { color: var(--tx-accent); }
+.memberContextTag {
+  font-family: var(--tx-mono);
+  font-size: 9px;
+  line-height: 1.2;
+  padding: 1px 4px;
+  border-radius: var(--tx-r-tag);
+  border: 1px solid var(--tx-hairline);
+  color: var(--tx-text-3);
+  flex: none;
+}
 .memberChipUnread {
   position: absolute;
   top: -5px;
