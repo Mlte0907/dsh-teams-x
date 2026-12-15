@@ -4,25 +4,36 @@
  *
  * Strategy (mirrors the user-maintained `dsh-compat-shim` philosophy, in the
  * opposite direction): the plugin natively targets the running host
- * (0.2.1-alpha.2), and every API touchpoint that has moved between releases is
+ * (0.3.0-rc.2), and every API touchpoint that has moved between releases is
  * resolved here by capability detection — prefer the newest surface, degrade
  * gracefully on older hosts. A future host upgrade only ever edits this file.
  *
- * Known drift points (verified against the 0.2.1-alpha.2 desktop bundle):
+ * Known drift points (verified against the 0.3.0-rc.2 package sources):
  * - `ctx.subagents.followup(parent, childId, content, opts)` (0.2.0-alpha.2)
  *   was replaced by `ctx.subagents.sendMessage(sender, targetId, content, opts)`,
- *   which is the only face the 0.2.1-alpha.2 manager still exposes.
+ *   which is the only face the shipping manager exposes. The retired name is
+ *   still probed so a cold-resumed 0.2.x host keeps working.
  * - `session.events` accessor became `session.ownEvents()` /
- *   `session.snapshotEvents()`. Both readers are now DEPRECATED on the host but
- *   still present, so the structural fallback stays as a safety net.
- * - `ctx.subagents.drainContinuableChildren` (0.2.0) became
- *   `ctx.subagents.drainChildren(parent, childIds)` on 0.2.1-alpha.2; the
- *   argument list is unchanged, so only the method name is probed.
+ *   `session.snapshotEvents()`. Both readers are still present on
+ *   0.3.0-rc.2, so the structural fallback stays as a safety net.
+ * - Per-child activation release moved out of the service: 0.2.1-alpha.2
+ *   exposed `drainChildren(parent, childIds)` (itself a rename of 0.2.0's
+ *   `drainContinuableChildren`); 0.3.0-rc.2 removed both and replaced them with
+ *   the `dispose()` handle on the `SubagentActivation` returned by
+ *   `startActivation`. TeamsX therefore tracks those handles here
+ *   ({@link trackActivation}) and releases them itself
+ *   ({@link releaseActivations}); the retired service methods remain a
+ *   fallback for hosts that still have them.
  * - The web server and workspace registry service keys have historical
  *   aliases (`webServer`/`httpServer`, `workspaceRegistry`/`workspace`).
- * - Member creation does NOT live here: it calls `subagents.startActivation`
- *   directly from `members.ts`, because that call cannot degrade — spawning has
- *   no fallback — so it is version-matched rather than feature-detected.
+ * - Connection's `requestRejection(request)` gate was retired in 0.3.0-rc.2;
+ *   `admit(request)` now answers a Peer admission or a rejection status. The
+ *   route gate lives in `web-routes.ts` because it is a client-plane type.
+ * - Member creation does NOT degrade: it calls `subagents.startActivation`
+ *   directly from `members.ts`. 0.3.0-rc.2 flattened the activation spec
+ *   (the 0.2.x `request` envelope is gone) and dropped the start-time
+ *   `persona` / `toolFilter` capabilities, so spawn is version-matched while
+ *   the composition they provided moved to `agent/created` in `members.ts`.
  * @module dsh-teams-x/compat
  */
 
@@ -90,7 +101,7 @@ export async function deliverToChild(
 
 /**
  * Read a child's own (non-inherited) session events across accessors:
- * `ownEvents()` (alpha.3) or `events.slice(seedLength)` (alpha.2).
+ * `ownEvents()` (0.2.1-alpha.3 and later) or `events.slice(seedLength)`.
  */
 export function sessionOwnEvents(session: Session): readonly SessionEvent[] {
   const own = session as Session & {
@@ -106,26 +117,66 @@ export function sessionOwnEvents(session: Session): readonly SessionEvent[] {
 }
 
 /**
- * Release every selected child activation after an interrupt. Prefers
- * 0.2.1-alpha.2's `drainChildren(parent, childIds)`; falls back to the retired
- * `drainContinuableChildren`, and returns `'unavailable'` on hosts where
- * interrupt is the strongest lifecycle operation.
+ * `dispose()` handles of the continuable children this process started, keyed
+ * by durable child id. 0.3.0-rc.2 removed the service-level per-child drain
+ * (`drainChildren`) and made the activation handle the only way to stop one
+ * child without tearing down its siblings, so TeamsX owns that handle itself.
  */
-export async function drainChildren(
+const activationHandles = new Map<SessionId, () => Promise<void>>()
+
+/**
+ * Remember one freshly started child's activation handle.
+ * @param childId - durable child session id.
+ * @param dispose - the activation's own stop-and-release operation.
+ */
+export function trackActivation(childId: SessionId, dispose: () => Promise<void>): void {
+  activationHandles.set(childId, dispose)
+}
+
+/**
+ * Drop a tracked handle without releasing it (the child settled on its own).
+ * @param childId - durable child session id.
+ */
+export function forgetActivation(childId: SessionId): void {
+  activationHandles.delete(childId)
+}
+
+/**
+ * Release every selected child activation after an interrupt.
+ *
+ * Prefers the tracked `SubagentActivation.dispose()` handles (0.3.0-rc.2).
+ * Children this process does not hold a handle for — a member started before a
+ * hot reload — fall back to the retired service drain methods, newest first.
+ * @returns `'drained'` when every selected child was released, `'unavailable'`
+ *   when a child had neither a handle nor a service drain behind it.
+ */
+export async function releaseActivations(
   ctx: Context,
   captain: Agent,
   childIds: readonly SessionId[],
 ): Promise<'drained' | 'unavailable'> {
+  const unhandled: SessionId[] = []
+  for (const childId of childIds) {
+    const dispose = activationHandles.get(childId)
+    if (dispose === undefined) {
+      unhandled.push(childId)
+      continue
+    }
+    activationHandles.delete(childId)
+    await dispose()
+  }
+  if (unhandled.length === 0) return 'drained'
+
   const runtime = ctx.subagents as typeof ctx.subagents & {
     drainChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
     drainContinuableChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
   }
   if (typeof runtime.drainChildren === 'function') {
-    await runtime.drainChildren(captain, childIds)
+    await runtime.drainChildren(captain, unhandled)
     return 'drained'
   }
   if (typeof runtime.drainContinuableChildren !== 'function') return 'unavailable'
-  await runtime.drainContinuableChildren(captain, childIds)
+  await runtime.drainContinuableChildren(captain, unhandled)
   return 'drained'
 }
 

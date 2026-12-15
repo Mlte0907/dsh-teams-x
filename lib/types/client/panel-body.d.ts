@@ -38,6 +38,13 @@ export declare function useTeamData(expanded: boolean, viewMode: 'live' | 'archi
     error?: string;
     stale: boolean;
     busy: boolean;
+    /**
+     * Whether a read has completed at least once. Before it, "no teams" means
+     * "nothing loaded yet" — the panel's own console is empty, not a session
+     * without a team — which is what a 0 → N team-start trigger needs to tell
+     * apart from a fresh page load.
+     */
+    read: boolean;
     reload: () => void;
 };
 export declare function TeamsXPanelBody({ sessionId, t, openMember, onClose }: TeamsXPanelBodyProps): ReactElement;

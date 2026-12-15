@@ -20,7 +20,7 @@ export declare const MEMBER_LABEL_PREFIX = "teamsx:";
 export declare const PERSONA_PROTOCOL_MAX_CHARS = 400;
 /** Runtime knobs for member spawning, resolved from plugin config. */
 export interface MemberRuntimeConfig {
-    /** Registered `ctx.subagents` provider name (must support continuable + persona). */
+    /** Registered `ctx.subagents` provider name (must be a continuable provider). */
     provider: string;
     /** Child delegation depth cap (0 forbids delegation entirely). */
     maxDepth?: number;
@@ -102,7 +102,7 @@ export declare function resolveMemberLlmSelection(ctx: Context, captain: Agent, 
  * cold resume restores the same selection from the owning team's durable
  * record. Members without a complete saved route still get failure reporting.
  */
-export declare function installMemberSelectionRuntime(ctx: Context, stateDir: string, onFailureSettled?: (workspace: string, teamId: string, memberName: string) => Promise<void>): MemberSelectionRuntime;
+export declare function installMemberSelectionRuntime(ctx: Context, stateDir: string, executionPrompt: string | undefined, onFailureSettled?: (workspace: string, teamId: string, memberName: string) => Promise<void>): MemberSelectionRuntime;
 /**
  * The member's system prompt (persona), shadowing the deployment persona for
  * that child. Self-contained: it replaces the whole persona section.

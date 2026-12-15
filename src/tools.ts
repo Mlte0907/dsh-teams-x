@@ -17,7 +17,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { drainChildren, readTokenUsage } from './compat.ts'
+import { readTokenUsage, releaseActivations } from './compat.ts'
 import { teamsXNoticeSource } from './message-source.ts'
 import {
   appendTaskProgress,
@@ -402,7 +402,7 @@ async function stopTeamMemberActivations(
 
   for (const memberId of memberIds) interruptMember(ctx, captain, memberId)
   try {
-    await drainChildren(ctx, captain, memberIds)
+    await releaseActivations(ctx, captain, memberIds)
     return
   } catch (error: unknown) {
     // Do not claim the stop request succeeded when the runtime could not
@@ -503,7 +503,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
     executionPrompt: config.executionPrompt,
     repairLoop: config.repairLoop,
   })
-  const memberSelections = installMemberSelectionRuntime(ctx, config.stateDir, (workspace, teamId, memberName) => (
+  const memberSelections = installMemberSelectionRuntime(ctx, config.stateDir, config.executionPrompt, (workspace, teamId, memberName) => (
     scheduler.kickMember(workspace, teamId, memberName)
   ))
 

@@ -25,6 +25,7 @@ import type { TeamActivitySnapshot } from '../snapshot-types.ts';
 import type { PanelTranslate } from './format.ts';
 import { TEAMSX_HALT_URL, TEAMSX_PAUSE_URL, TEAMSX_PLAN_URL, TEAMSX_STATE_URL } from './endpoints.ts';
 import { DISCOVERY_INTERVAL_MS, POLL_INTERVAL_MS, TeamsXPanelBody, type TeamsXPanelBodyProps } from './panel-body.tsx';
+import type { OpenSidebarTab } from './panel-hosts.tsx';
 export { TEAMSX_STATE_URL, TEAMSX_HALT_URL, TEAMSX_PAUSE_URL, TEAMSX_PLAN_URL };
 export { POLL_INTERVAL_MS, DISCOVERY_INTERVAL_MS };
 export type { PanelTranslate };
@@ -33,9 +34,15 @@ export type { TeamsXPanelBodyProps };
 export interface ActivityPanelProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<'teamsX'> {
     /** Open one member's transcript (wired by the plugin shell). */
     readonly openMember: (parentId: TeamActivitySnapshot['captainSessionId'], childId: string) => void;
+    /**
+     * Reveal the TeamsX tab in the right Sidebar (wired by the plugin shell;
+     * absent — and then a no-op — on a host without that column). Called once
+     * when a team starts for this session; see the team-start effect below.
+     */
+    readonly openSidebar?: OpenSidebarTab;
 }
 /**
  * The session-scoped shell: a header chip that exists only when THIS session
  * owns or participates in a live team; the expanded panel portals to body.
  */
-export declare function ActivityPanel({ sessionId, t, openMember }: ActivityPanelProps): ReactElement | null;
+export declare function ActivityPanel({ sessionId, t, openMember, openSidebar }: ActivityPanelProps): ReactElement | null;

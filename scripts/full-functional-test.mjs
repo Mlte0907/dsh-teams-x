@@ -91,11 +91,22 @@ function makeMockCtx() {
       }),
     },
     subagents: {
-      list: () => ['mock-spawn'],
-      getProvider: () => ({ capabilities: { persona: true, toolFilter: true }, prepareContinuable: () => ({}) }),
-      startContinuable: async () => ({ childId: `child-${++childCounter}` }),
+      // dsh 0.3.0-rc.2 surface: `continuable: true` is the capability flag,
+      // `startActivation` carries a flat spec, and the returned activation owns
+      // its own `dispose()`.
+      getProvider: () => ({
+        name: 'mock-spawn',
+        capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+        inheritsParentContext: false,
+        continuable: true,
+      }),
+      startActivation: async () => ({
+        childId: `child-${++childCounter}`,
+        name: 'mock',
+        result: Promise.resolve({}),
+        dispose: async () => {},
+      }),
       interrupt: () => {},
-      registerContinuableSetup: () => {},
       sendMessage: async () => ({}),
     },
     on: () => () => {},
@@ -714,11 +725,20 @@ try {
     check('G16', 'sessionOwnEvents: ownEvents() 优先', compat.sessionOwnEvents({ ownEvents: () => [1, 2] }).length === 2)
     check('G17', 'sessionOwnEvents: legacy seedLength 切片', compat.sessionOwnEvents({ header: { seedLength: 3 }, events: [0, 0, 0, 'a', 'b'] }).length === 2)
     const ctxD1 = makeMockCtx()
-    ctxD1.ctx.subagents = { drainContinuableChildren: async () => {} }
-    check('G18', 'drainChildren: 有能力 → drained', await compat.drainChildren(ctxD1.ctx, makeAgent('p', WS), ['c']) === 'drained')
+    ctxD1.ctx.subagents = {}
+    let disposedG18 = 0
+    compat.trackActivation('child-g18', async () => { disposedG18 += 1 })
+    check('G18', 'releaseActivations: 持有的 activation 句柄 → drained + dispose 调用',
+      await compat.releaseActivations(ctxD1.ctx, makeAgent('p', WS), ['child-g18']) === 'drained' && disposedG18 === 1)
     const ctxD2 = makeMockCtx()
-    ctxD2.ctx.subagents = {}
-    check('G19', 'drainChildren: 无能力 → unavailable', await compat.drainChildren(ctxD2.ctx, makeAgent('p', WS), ['c']) === 'unavailable')
+    let legacyDrainG19 = 0
+    ctxD2.ctx.subagents = { drainChildren: async () => { legacyDrainG19 += 1 } }
+    check('G19', 'releaseActivations: 无句柄 → 回退旧 drainChildren',
+      await compat.releaseActivations(ctxD2.ctx, makeAgent('p', WS), ['child-g19']) === 'drained' && legacyDrainG19 === 1)
+    const ctxD3 = makeMockCtx()
+    ctxD3.ctx.subagents = {}
+    check('G20', 'releaseActivations: 两者皆无 → unavailable',
+      await compat.releaseActivations(ctxD3.ctx, makeAgent('p', WS), ['child-g20']) === 'unavailable')
   }
 
   // ══════════════════ I 安全性 ══════════════════
@@ -764,8 +784,11 @@ try {
     }
     const handlerCalls = []
     const server = { register: (route) => { handlerCalls.push(route); return () => {} } }
+    // dsh 0.3.0-rc.2 gate: `admit()` answers a Peer admission or a rejection status.
     const gated = webRoutes.authenticatedWebRoutes(server, () => ({
-      requestRejection: (req) => (req.headers.authorization === undefined ? 401 : req.headers.authorization === 'expired' ? 403 : undefined),
+      admit: (req) => (req.headers.authorization === undefined
+        ? { rejection: 401 }
+        : req.headers.authorization === 'expired' ? { rejection: 403 } : { peer: {} }),
     }))
     gated.register({ kind: 'exact', path: '/x', handler: async () => {} })
     const r401 = makeRes()
@@ -776,7 +799,7 @@ try {
     check('I12', '过期凭据 → HTTP 403', r403.statusCode === 403)
     let reached = false
     const server2 = { register: (route) => { handlerCalls.push(route); return () => {} } }
-    const gated2 = webRoutes.authenticatedWebRoutes(server2, () => ({ requestRejection: () => undefined }))
+    const gated2 = webRoutes.authenticatedWebRoutes(server2, () => ({ admit: () => ({ peer: {} }) }))
     gated2.register({ kind: 'exact', path: '/y', handler: async () => { reached = true } })
     await handlerCalls[1].handler({ headers: { authorization: 'ok' } }, makeRes())
     check('I13', '认证通过 → handler 执行', reached === true)

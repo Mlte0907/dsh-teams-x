@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.11.6 (2026-12-15)
+
+- **对齐 DeepSeek Harness 0.3.0-rc.2（运行中的宿主：`@deepseek-ai/dsh-desktop-runtime` 0.3.0-rc.2，app.asar build `841f76d3c51966375ebed9b25512ebce4ac02079`）。** 上一版面向 0.2.1-alpha.2；0.3.0 系列重做了子代理激活契约与客户端信任门。差异逐条对照 npm 上 0.2.1-alpha.2 与 0.3.0-rc.2 的包源码/类型得到，未依赖推测。
+
+  **A. 安装与元数据（此前是硬阻断）**
+  1. `engines.dsh` 原为 `>=0.2.1-rc.1 <0.3.0-0`，在 `semver.satisfies(..., {includePrerelease:true})` 下**不接受 0.3.0-rc.2**（`rc.2` > `0-`），而 host 的 `plugin-compatibility` 规定「存在 `engines.dsh` 时它单独决定，peer 全被忽略」→ 插件在 0.3.0-rc.2 上**不会激活**（profile 里 0.11.5 的安装即为此状态：`teamsx_*` 工具全不出现）。改为 `>=0.3.0-rc.2 <0.4.0-0`。
+  2. `peerDependencies` 的 14 个 `@deepseek-ai/dsh-*` 统一 `>=0.3.0-rc.2`；`cordis` `>=4.2.0`、`schemastery` `>=3.20.0`（与 0.3.0-rc.2 运行时实际携带的版本一致）。
+
+  **B. 成员派生（`src/members.ts`）—— 主链路**
+  3. `SubagentActivationSpec` 扁平化：0.2.x 的 `request: { prompt, parent, persona, toolFilter, agentOptions, maxDepth }` 外壳被删除，任务字段直接内联。`spawnMember` 改为扁平 spec，并补上两版都要求、旧代码一直没写的 `delivery: 'parent'`（0.3.0-rc.2 的 manager 会读它决定结算通知）。
+  4. `SubagentProvider.prepareContinuable`（方法即能力）被删除，改为 `continuable: true` 标记位；`spawnMember` 的能力判定随之改为该标记位。
+  5. **`persona` / `toolFilter` 从启动参数里移除**（`SubagentStartRequest` 与 `SubagentCapabilities` 都不再有这两个字段；宿主自己的 `tool-subagent` 现在对这两个配置直接抛错，指引改用 Agent Preset）。TeamsX 不能为每个成员生成 Preset（Preset 是部署 YAML），因此把这两项搬到**子 Agent 自己的创建窗口**：`agent/created` 监听器里用 `child.ctx` 注册 `deployment:persona-prefix` 段落（与宿主退役选项同名同 order，仍然遮蔽部署人设）+ `child.ctx.get('tools').restrict({ deny: 队长专属工具 })`。`agent/created` 的契约就是「创建完成前被 await，AgentLoop 在此前不取用输入」，所以落点与旧启动参数等价。
+  6. `installModelSelection(agentCtx, selectionRef)` 降为单参 `installModelSelection(agentCtx)`：路由不再是可变 ref，而是 Session 上的 `model/selection` 投影 + `agent.model.select()`。成员路由改为创建窗口内 `child.model.select(...)` 记录（含 reasoningEffort），fallback 切换改为 `child.model.select(fallbackRoute)`。
+
+  **C. 回收与停止（`src/compat.ts` / `src/tools.ts`）**
+  7. `ctx.subagents.drainChildren(parent, childIds)` 与更早的 `drainContinuableChildren`**都被删除**，官方指引称没有「按 id 释放单个常驻子代理」的替代、只有整树 `drainDescendants([root])`。TeamsX 改为**持有** `startActivation` 返回的 `SubagentActivation.dispose()` 句柄（`compat.trackActivation` / `releaseActivations`），halt 时逐个 dispose；对热重载前启动、本进程没有句柄的成员，仍回退到旧的两级 drain 方法探测。
+  8. `ctx.subagents.list()` 被删除（只在 provider 缺失的报错文案里用到），改为不列清单的明确报错；provider 发现仍走 `getProvider`。
+
+  **D. 客户端信任门（`src/web-routes.ts`）**
+  9. Connection 的 `requestRejection(request)` 被 `admit(request)` 取代，后者返回 `{ peer }` 或 `{ rejection: 401|403|503 }`。活动面板两条裸 Web 路由的认证包装改为 `admit`，缺 Connection 仍按 503 处理。
+
+  **E. 需要知道的行为差异（未自行取舍，如实列出）**
+  - **成员人设的落地位置变了**：从「子 Agent 作用域的系统提示段落（由宿主启动参数安装）」变为「同一段落，但由 TeamsX 在 `agent/created` 里安装」。文本与 order 不变，安装者变了。
+  - **fallback 重试不再换路由**：0.3.0-rc.2 的步骤在准备时捕获模型选择，`agent/request-error` 返回 `retry` 会复用该选择，因此「切到备用模型并立即重试同一步」不会用上备用路由（重试仍是原模型）。现在 `child.model.select()` 记录的新路由从**下一个步/下一轮**生效；重试仍保留一次（对瞬时错误仍有效），失败后按原路径记失败并在后续轮次使用备用路由。若要求「同一轮内换路由续跑」，需要宿主提供步骤级重选能力，属宿主侧缺口。
+  - **成员可见工具由 TeamsX 自己收窄**（见 B5），而非宿主启动期裁剪；若未来宿主 Preset 成为唯一组合入口，这段可迁到 Preset。
+  - `Session.ownEvents()` 在 0.3.0-rc.2 仍在但已 `@deprecated`（推荐 `readEvents` / `sessionQuery`）；TeamsX 继续用它读子代理描述符，未迁移，属既有技术债而非本版新破坏。
+
+- **验证（本机实跑，宿主类型取 npm 发布的 0.3.0-rc.2）**：`devDependencies` 原本全部 `link:./deepseek-harness/...`（该检出在本机不存在，故 `pnpm verify` 历史上从没跑过），本次在 `/tmp/teamsx-verify` 副本里把它们替换成 `0.3.0-rc.2` 的发布包后：`tsc -p tsconfig.json`、`tsc -p tsconfig.client.json` **双双零错**；`tsdown` 打包通过（`lib/client.js` 195.54 kB）；`verify:version`、`smoke:client`、`verify:flow` 全绿；`scripts/full-functional-test.mjs` **248/248 PASS**。为此同步改了测试里的宿主替身：mock provider 改 `continuable: true` + `startActivation` 返回带 `dispose()` 的激活，drain 用例改测句柄释放与旧方法回退（G18–G20），认证门用例改测 `admit`（I11–I13）。`verify:icons` 未跑通：本机 Node 24.19 的 `process.features.typescript === false`（编译时未带 TS 支持），脚本无法加载 `src/client/icon-data.ts`，与本次改动无关。
+
 ## 0.11.5 (2026-10-11)
 
 - **版本号改成「只在 `package.json` 里写一次」**：`src/client/version.ts` 不再携带任何版本字面量——构建期由 tsdown `define` 注入；注入不到（裸 `tsc`、烟测直接 import 模块文件）就渲染**不带版本号**的标题（`tab.plain` / `panel.title.plain`），而不是渲染一个可能过期、还得靠人记得同步的数字。新增 `scripts/verify-version.mjs`（`pnpm verify:version`，也接进 CI 的同一道门）：校验已入库的 `lib/client.js` 的注入值等于 `package.json`、且 `lib/client/version.js` 与源码里**不含**任何版本字面量——"改了版本号却忘了重建 `lib/`"从此是**失败**，不是静默发出一个错版本。

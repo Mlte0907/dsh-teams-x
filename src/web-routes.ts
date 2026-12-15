@@ -10,7 +10,13 @@ export interface WebRouteHost {
   }): () => void
 }
 
-export type BrowserRequestGate = Pick<HostConnectionService, 'requestRejection'>
+/**
+ * Connection's request-trust face. dsh 0.3.0-rc.2 retired the boolean-ish
+ * `requestRejection` helper: the gate is now `admit`, which applies the same
+ * Host/Origin fence and browser authentication and answers either the Peer it
+ * speaks for or the status refusing the request.
+ */
+export type BrowserRequestGate = Pick<HostConnectionService, 'admit'>
 
 /**
  * Raw WebServer routes do not inherit Connection's authentication fence, so
@@ -28,7 +34,18 @@ export function authenticatedWebRoutes(
         ...route,
         async handler(req, res) {
           const gate = connection()
-          const rejection = gate === undefined ? 503 : gate.requestRejection(req)
+          let rejection: 401 | 403 | 503 | undefined
+          if (gate === undefined) {
+            rejection = 503
+          } else {
+            const admission = gate.admit({
+              headers: req.headers,
+              ...req.method === undefined ? {} : { method: req.method },
+              ...req.url === undefined ? {} : { url: req.url },
+              ...req.socket === undefined ? {} : { socket: { destroyed: req.socket.destroyed } },
+            })
+            rejection = 'rejection' in admission ? admission.rejection : undefined
+          }
           if (rejection !== undefined) {
             res.writeHead(rejection, {
               'content-type': 'application/json; charset=utf-8',

@@ -17,8 +17,9 @@ import { installModelSelection, type Agent, type ModelSelection } from '@deepsee
 import { foldSubagentDescriptor, SubagentError } from '@deepseek-ai/dsh-subagent'
 import { createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { join } from 'node:path'
-import { deliverToChild, sessionOwnEvents } from './compat.ts'
+import { deliverToChild, forgetActivation, sessionOwnEvents, trackActivation } from './compat.ts'
 import { TEAMS_X_RELAY_SOURCE } from './message-source.ts'
 import {
   acknowledgeMailbox,
@@ -65,7 +66,7 @@ function brandedSessionId(value: string): SessionId {
 
 /** Runtime knobs for member spawning, resolved from plugin config. */
 export interface MemberRuntimeConfig {
-  /** Registered `ctx.subagents` provider name (must support continuable + persona). */
+  /** Registered `ctx.subagents` provider name (must be a continuable provider). */
   provider: string
   /** Child delegation depth cap (0 forbids delegation entirely). */
   maxDepth?: number
@@ -313,6 +314,7 @@ function onLegacySessionStart(
 export function installMemberSelectionRuntime(
   ctx: Context,
   stateDir: string,
+  executionPrompt: string | undefined,
   onFailureSettled?: (workspace: string, teamId: string, memberName: string) => Promise<void>,
 ): MemberSelectionRuntime {
   const pending = new Map<string, MemberLlmSelection>()
@@ -361,11 +363,13 @@ export function installMemberSelectionRuntime(
     const workspace = child.session.header.cwd ?? process.cwd()
     const stateRoot = join(workspace, stateDir)
     const key = pendingSelectionKey(parentSessionId, descriptor.label)
+    // One durable read serves both paths: cold resume restores the route from
+    // it, and the member's persona is rebuilt from it below.
+    const team = readTeamSync(stateRoot, teamId)
+    if (team === undefined || team.captainSessionId !== parentSessionId) return undefined
+    const durableMember = team.members.find((member) => member.name === memberName)
     let selection = pending.get(key)
     if (selection === undefined) {
-      const team = readTeamSync(stateRoot, teamId)
-      if (team === undefined || team.captainSessionId !== parentSessionId) return undefined
-      const durableMember = team.members.find((member) => member.name === memberName)
       selection = selectionFromMember(durableMember)
       if (selection !== undefined
         && (descriptor.agentProvider !== durableMember?.provider || descriptor.agentModel !== durableMember?.model)) {
@@ -377,6 +381,7 @@ export function installMemberSelectionRuntime(
         return undefined
       }
     }
+    applyMemberComposition(childCtx, team, memberName, stateDir, executionPrompt)
 
     let lastFailedTurn: number | undefined
     // The final-error event precedes driver quiescence; observe the real
@@ -424,21 +429,35 @@ export function installMemberSelectionRuntime(
       installed.set(child.id, disposeFailure)
       return undefined
     }
-    const selectionRef = { current: modelSelection(selection), assembled: undefined as ModelSelection | undefined }
-    const disposeSelection = installModelSelection(childCtx, selectionRef)
+    const disposeSelection = installModelSelection(childCtx)
+    // 0.3.0-rc.2 records the route on the Session instead of routing through a
+    // mutable selection ref. Recording it here — inside the creation window —
+    // makes the first prepared step use exactly what spawn admitted.
+    try {
+      child.model.select(modelSelection(selection))
+    } catch (error: unknown) {
+      ctx.logger.warn(`teams-x: could not record the model route for member "${memberName}": ${String(error)}`)
+    }
     const fallback = selection.fallback
     let switched = false
     const disposeFallback = childCtx.on('agent/request-error', async (payload, next) => {
       if (payload.agent.id !== child.id || payload.signal.aborted) return next()
       const transition = selectFallbackRoute(
-        selectionRef.current ?? { provider: selection.provider, model: selection.model },
+        child.model.current() ?? { provider: selection.provider, model: selection.model },
         fallback,
         payload.failure.code,
         switched,
       )
       if (fallback !== undefined && transition.retry) {
         switched = transition.switched
-        selectionRef.current = transition.selection
+        // A recorded selection applies from the next prepared step; the retry
+        // that follows reuses the selection the failing request was prepared
+        // with. Record the fallback so later steps and turns use it.
+        try {
+          child.model.select(transition.selection)
+        } catch (error: unknown) {
+          ctx.logger.warn(`teams-x: could not record the fallback route for member ${child.id}: ${String(error)}`)
+        }
         await updateFallbackState(stateRoot, teamId, memberName, fallback).catch((error: unknown) => {
           ctx.logger.warn(`teams-x: failed to persist fallback route: ${String(error)}`)
         })
@@ -623,6 +642,52 @@ Working rules:
 }
 
 /**
+ * Install the two contributions 0.2.x accepted as start-time subagent options.
+ *
+ * dsh 0.3.0-rc.2 retired `SubagentStartRequest.persona` and `.toolFilter` and
+ * names the child's Agent Preset as their owner. A preset is deployment YAML,
+ * so TeamsX cannot mint one per member; instead it composes the child itself
+ * from `agent/created`, which runs inside the creation window — before the
+ * first prompt assembly and before any inbox message is claimed. The persona
+ * section uses the host's own `deployment:persona-prefix` name and order, so
+ * it shadows the deployment persona exactly as the retired option did, and the
+ * restriction denies the same captain-only tools.
+ * @param childCtx - the new member's Agent-scoped context.
+ * @param team - durable team the member belongs to.
+ * @param memberName - the member's name inside that team.
+ * @param stateDir - TeamsX state directory name, for the persona's paths.
+ * @param executionPrompt - plugin-wide execution guidance, if configured.
+ */
+function applyMemberComposition(
+  childCtx: Context,
+  team: TeamState,
+  memberName: string,
+  stateDir: string,
+  executionPrompt: string | undefined,
+): void {
+  // Never throw from a creation listener: a composition failure must not take
+  // down the session start that every other listener depends on.
+  try {
+    const tools = childCtx.get('tools')
+    tools?.restrict({ deny: [...MEMBER_DENIED_TOOLS] })
+  } catch (error: unknown) {
+    childCtx.logger.warn(`teams-x: could not restrict member tools: ${String(error)}`)
+  }
+  const member = team.members.find((candidate) => candidate.name === memberName)
+  const systemPrompt = childCtx.get('systemPrompt')
+  if (member === undefined || systemPrompt === undefined) return
+  try {
+    systemPrompt.section({
+      name: PERSONA_PREFIX_SECTION,
+      order: systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      text: memberPersona(team, member, stateDir, executionPrompt),
+    })
+  } catch (error: unknown) {
+    childCtx.logger.warn(`teams-x: could not install the member persona: ${String(error)}`)
+  }
+}
+
+/**
  * The initial user message delivered when the member is created.
  * Counts non-terminal tasks already assigned to this member on the draft.
  */
@@ -658,38 +723,50 @@ export async function spawnMember(
   const provider = ctx.subagents.getProvider(config.provider)
   if (provider === undefined) {
     throw new Error(
-      `teams-x: no subagent provider "${config.provider}" is registered (available: ${ctx.subagents.list().join(', ') || 'none'}) — `
+      `teams-x: no subagent provider "${config.provider}" is registered — `
       + 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition',
     )
   }
-  if (provider.prepareContinuable === undefined) {
+  // dsh 0.3.0-rc.2 replaced the `prepareContinuable()` method with the
+  // `continuable: true` capability flag; method presence is no longer the
+  // capability signal.
+  if (provider.continuable !== true) {
     throw new Error(`teams-x: provider "${config.provider}" does not support continuable members`)
   }
-  if (!provider.capabilities.persona) {
-    throw new Error(`teams-x: provider "${config.provider}" cannot apply a member persona`)
-  }
-  if (!provider.capabilities.toolFilter) {
-    throw new Error(`teams-x: provider "${config.provider}" cannot restrict captain-only tools for members`)
-  }
   const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
+  // The start-time `persona` and `toolFilter` options were removed in
+  // 0.3.0-rc.2; the equivalent contributions are installed in the child's own
+  // creation window by `applyMemberComposition` (see handleSessionCreated).
   const start = await selections.withPending(captain.id, label, llmSelection, () => (
     ctx.subagents.startActivation({
       provider: config.provider,
       label,
-      request: {
-        prompt: [{ type: 'text', text: memberWelcome(team, member.name) }],
-        parent: captain,
-        persona: memberPersona(team, member, stateDir, config.executionPrompt),
-        toolFilter: { deny: [...MEMBER_DENIED_TOOLS] },
-        agentOptions: {
-          provider: llmSelection.provider,
-          model: llmSelection.model,
-        },
-        ...config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {},
+      prompt: [{ type: 'text', text: memberWelcome(team, member.name) }],
+      parent: captain,
+      agentOptions: {
+        provider: llmSelection.provider,
+        model: llmSelection.model,
       },
+      ...config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {},
       signal,
+      // Members report through the mailbox and steering; parent delivery keeps
+      // the host's settlement notification for the captain, as it did before
+      // 0.3.0-rc.2 made the policy explicit.
+      delivery: 'parent',
     })
   ))
+  // The activation handle is the only per-child release path left on
+  // 0.3.0-rc.2 (`drainChildren` was removed); keep it until the member is
+  // halted. `result` rejects on a capture failure, which the mailbox path
+  // already reports, so never leave it unobserved.
+  trackActivation(start.childId, () => start.dispose())
+  void start.result.then(
+    () => { forgetActivation(start.childId) },
+    (error: unknown) => {
+      forgetActivation(start.childId)
+      ctx.logger.warn(`teams-x: member ${start.childId} settled with an error: ${String(error)}`)
+    },
+  )
   member.id = start.childId
 }
 

@@ -4,20 +4,36 @@
  *
  * Strategy (mirrors the user-maintained `dsh-compat-shim` philosophy, in the
  * opposite direction): the plugin natively targets the running host
- * (0.1.3-alpha.1 source checkout), and every API touchpoint that has moved
- * between releases is resolved here by capability detection — prefer the
- * newest surface, degrade gracefully on older hosts. A future host upgrade
- * only ever edits this file.
+ * (0.3.0-rc.2), and every API touchpoint that has moved between releases is
+ * resolved here by capability detection — prefer the newest surface, degrade
+ * gracefully on older hosts. A future host upgrade only ever edits this file.
  *
- * Known drift points (verified against the checkout):
- * - `ctx.subagents.followup(parent, childId, content, opts)` (alpha.2) was
- *   replaced by `ctx.subagents.sendMessage(sender, targetId, content, opts)`
- *   (alpha.3, packages/subagent/subagent/src/index.ts:276).
- * - `session.events` accessor (alpha.2) became `session.ownEvents()` /
- *   `session.snapshotEvents()` (alpha.3, packages/core/session/src/index.ts).
- * - `ctx.subagents.drainContinuableChildren` is optional on older hosts.
+ * Known drift points (verified against the 0.3.0-rc.2 package sources):
+ * - `ctx.subagents.followup(parent, childId, content, opts)` (0.2.0-alpha.2)
+ *   was replaced by `ctx.subagents.sendMessage(sender, targetId, content, opts)`,
+ *   which is the only face the shipping manager exposes. The retired name is
+ *   still probed so a cold-resumed 0.2.x host keeps working.
+ * - `session.events` accessor became `session.ownEvents()` /
+ *   `session.snapshotEvents()`. Both readers are still present on
+ *   0.3.0-rc.2, so the structural fallback stays as a safety net.
+ * - Per-child activation release moved out of the service: 0.2.1-alpha.2
+ *   exposed `drainChildren(parent, childIds)` (itself a rename of 0.2.0's
+ *   `drainContinuableChildren`); 0.3.0-rc.2 removed both and replaced them with
+ *   the `dispose()` handle on the `SubagentActivation` returned by
+ *   `startActivation`. TeamsX therefore tracks those handles here
+ *   ({@link trackActivation}) and releases them itself
+ *   ({@link releaseActivations}); the retired service methods remain a
+ *   fallback for hosts that still have them.
  * - The web server and workspace registry service keys have historical
  *   aliases (`webServer`/`httpServer`, `workspaceRegistry`/`workspace`).
+ * - Connection's `requestRejection(request)` gate was retired in 0.3.0-rc.2;
+ *   `admit(request)` now answers a Peer admission or a rejection status. The
+ *   route gate lives in `web-routes.ts` because it is a client-plane type.
+ * - Member creation does NOT degrade: it calls `subagents.startActivation`
+ *   directly from `members.ts`. 0.3.0-rc.2 flattened the activation spec
+ *   (the 0.2.x `request` envelope is gone) and dropped the start-time
+ *   `persona` / `toolFilter` capabilities, so spawn is version-matched while
+ *   the composition they provided moved to `agent/created` in `members.ts`.
  * @module dsh-teams-x/compat
  */
 import type { Context } from '@deepseek-ai/cordis';
@@ -41,15 +57,30 @@ export interface DeliveryOptions {
 export declare function deliverToChild(ctx: Context, captain: Agent, childId: SessionId, content: ContentBlock[], options: DeliveryOptions): Promise<boolean>;
 /**
  * Read a child's own (non-inherited) session events across accessors:
- * `ownEvents()` (alpha.3) or `events.slice(seedLength)` (alpha.2).
+ * `ownEvents()` (0.2.1-alpha.3 and later) or `events.slice(seedLength)`.
  */
 export declare function sessionOwnEvents(session: Session): readonly SessionEvent[];
 /**
- * Release every selected child activation after an interrupt. Prefers the
- * alpha.3+ `drainContinuableChildren`; returns `'unavailable'` on hosts
- * where interrupt is the strongest lifecycle operation.
+ * Remember one freshly started child's activation handle.
+ * @param childId - durable child session id.
+ * @param dispose - the activation's own stop-and-release operation.
  */
-export declare function drainChildren(ctx: Context, captain: Agent, childIds: readonly SessionId[]): Promise<'drained' | 'unavailable'>;
+export declare function trackActivation(childId: SessionId, dispose: () => Promise<void>): void;
+/**
+ * Drop a tracked handle without releasing it (the child settled on its own).
+ * @param childId - durable child session id.
+ */
+export declare function forgetActivation(childId: SessionId): void;
+/**
+ * Release every selected child activation after an interrupt.
+ *
+ * Prefers the tracked `SubagentActivation.dispose()` handles (0.3.0-rc.2).
+ * Children this process does not hold a handle for — a member started before a
+ * hot reload — fall back to the retired service drain methods, newest first.
+ * @returns `'drained'` when every selected child was released, `'unavailable'`
+ *   when a child had neither a handle nor a service drain behind it.
+ */
+export declare function releaseActivations(ctx: Context, captain: Agent, childIds: readonly SessionId[]): Promise<'drained' | 'unavailable'>;
 /** Cumulative per-session token usage projected by @deepseek-ai/dsh-token-meter. */
 export interface SessionTokenUsage {
     inputTokens: number;

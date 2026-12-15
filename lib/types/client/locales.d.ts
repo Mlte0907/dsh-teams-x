@@ -9,6 +9,7 @@ export declare const TEAMSX_LOCALE_NAMESPACE = "teamsX";
 export declare const zh: {
     'panel.aria': string;
     'panel.title': string;
+    'panel.title.plain': string;
     'panel.empty': string;
     'panel.pickSession': string;
     'panel.refresh': string;
@@ -18,6 +19,7 @@ export declare const zh: {
     'panel.error': string;
     'panel.stale': string;
     tab: string;
+    'tab.plain': string;
     'sidebar.guideDescription': string;
     'team.progressLabel': string;
     'team.phase.staged': string;
