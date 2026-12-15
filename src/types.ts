@@ -145,6 +145,9 @@ export interface TeamTask {
   updatedAt: number
 }
 
+/** Member context initialization mode. */
+export type MemberContextMode = 'fresh' | 'fork'
+
 /** Member lifecycle status. */
 export type MemberStatus = 'idle' | 'working' | 'removed'
 
@@ -156,6 +159,8 @@ export interface TeamMember {
   name: string
   /** Role description, e.g. `researcher`, `engineer`, `reviewer`. */
   role?: string
+  /** Context initialization mode when spawned (`fresh` default, or `fork` from captain). */
+  context?: MemberContextMode
   /** Resolved LLM provider/model/effort route captured when this member was created. */
   provider?: string
   model?: string
@@ -197,6 +202,30 @@ export interface TeamMessage {
   readAt?: number
 }
 
+/** Durable approval audit record stored on TeamState. */
+export interface TeamApprovalMeta {
+  readonly at: number
+  readonly via: 'tool' | 'web'
+  readonly confirmation?: string
+  readonly snapshot: {
+    readonly members: readonly string[]
+    readonly tasks: readonly string[]
+  }
+}
+
+/** One structured operation record in `<teamId>/operations.jsonl`. */
+export interface TeamOperationEntry {
+  readonly ts: number
+  readonly actor: string
+  readonly action: string
+  readonly via?: 'tool' | 'web' | 'scheduler'
+  readonly taskId?: string
+  readonly memberName?: string
+  readonly from?: string
+  readonly to?: string
+  readonly detail?: string
+}
+
 /** The full durable team record. */
 export interface TeamState {
   /** Original team name. */
@@ -222,6 +251,8 @@ export interface TeamState {
   planReviewState?: 'awaiting_review' | 'awaiting_feedback'
   /** Timestamp written only after a staged plan is explicitly approved. */
   approvedAt?: number
+  /** Full approval provenance & plan snapshot recorded at approval time. */
+  approval?: TeamApprovalMeta
   /** Human halt from the captain chat; unfinished work is cancelled until resume. */
   halted?: boolean
   haltedAt?: number

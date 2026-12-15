@@ -243,7 +243,14 @@ declare module '@deepseek-ai/dsh-system-prompt' {
   export const PERSONA_PREFIX_SECTION: string
 
   export interface SystemPromptService {
-    section(def: { name: string; order: number; text: string | (() => string) }): () => void
+    section(def: {
+      name: string
+      order: number
+      text: string | ((context?: {
+        readonly agent?: import('@deepseek-ai/dsh-agent').Agent
+        readonly session?: import('@deepseek-ai/dsh-session').Session
+      }) => string)
+    }): () => void
     getSectionOrder(key: string): number
   }
 }

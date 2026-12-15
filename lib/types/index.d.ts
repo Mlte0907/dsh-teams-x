@@ -47,6 +47,8 @@ export interface Config {
     profiles?: Record<string, TeamProfileConfig>;
 }
 export declare const Config: z<Config>;
-/** The model-facing usage policy: when and how to drive TeamsX. */
+/** Compact trigger prompt shown before a session has an active team. */
+export declare function triggerSectionText(profilesText?: string): string;
+/** The model-facing usage policy shown once a team is active for the session. */
 export declare function usageSectionText(toolNames: string, profilesText?: string): string;
 export declare function apply(ctx: Context, config: Config): void;

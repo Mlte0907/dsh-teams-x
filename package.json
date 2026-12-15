@@ -59,9 +59,10 @@
     "verify:icons": "node scripts/export-icons.mjs --check",
     "verify:version": "node scripts/verify-version.mjs",
     "test:functional": "node --import ./scripts/register-host-resolver.mjs scripts/full-functional-test.mjs",
+    "test:v2": "node --import ./scripts/register-host-resolver.mjs --test tests/*.test.mjs",
     "prepublishOnly": "npm run build && npm run verify:version && npm run smoke:client && node scripts/prepublish-guard.mjs",
     "postinstall": "node scripts/postinstall-check.mjs",
-    "verify": "npm run typecheck && npm run build && npm run verify:version && npm run verify:flow && npm run verify:icons && npm run test:functional"
+    "verify": "npm run typecheck && npm run build && npm run verify:version && npm run verify:flow && npm run verify:icons && npm run test:functional && npm run test:v2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.2.0",

@@ -23,15 +23,17 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
   TERMINAL_TASK_STATUSES,
   type TaskStatus,
+  type TeamApprovalMeta,
   type TeamMember,
   type TeamMessage,
+  type TeamOperationEntry,
   type TeamState,
   type TeamTask,
 } from './types.ts'
@@ -72,6 +74,47 @@ export async function writeTaskArtifact(
   return { output: preview, artifact: { file: `artifacts/${file}`, bytes: output.length } }
 }
 
+/**
+ * Read a persisted task artifact safely from `<stateRoot>/<teamId>/artifacts/`.
+ * Accepts either a plain filename (`t1-a1.txt`) or `artifacts/t1-a1.txt` and
+ * rejects any path traversal, slashes, or null bytes.
+ */
+export async function readTaskArtifact(
+  stateRoot: string,
+  teamId: string,
+  fileName: string,
+  maxChars = 32_000,
+): Promise<{ file: string; content: string; bytes: number; truncated: boolean }> {
+  const raw = fileName.trim()
+  const base = raw.startsWith('artifacts/') ? raw.slice('artifacts/'.length) : raw
+  if (
+    base === ''
+    || base === '.'
+    || base === '..'
+    || base.includes('/')
+    || base.includes('\\')
+    || base.includes('..')
+    || base.includes('\0')
+  ) {
+    throw new Error(`invalid artifact file name: ${JSON.stringify(fileName)}`)
+  }
+  const safeTeam = sanitizeKey(teamId)
+  if (safeTeam === '' || safeTeam !== teamId) {
+    throw new Error(`invalid team id for artifact lookup: ${JSON.stringify(teamId)}`)
+  }
+  const absPath = join(stateRoot, teamId, 'artifacts', base)
+  const full = await readFile(absPath, 'utf8')
+  const bytes = Buffer.byteLength(full, 'utf8')
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 32_000
+  const truncated = full.length > limit
+  return {
+    file: `artifacts/${base}`,
+    content: truncated ? full.slice(0, limit) : full,
+    bytes,
+    truncated,
+  }
+}
+
 /** Append one progress note to an open attempt, dropping the oldest beyond the cap. */
 export function appendTaskProgress(task: TeamTask, text: string): void {
   const entry = { at: Date.now(), text }
@@ -90,13 +133,11 @@ export async function readTeamOperations(
   stateRoot: string,
   teamId: string,
   limit = 50,
-): Promise<Array<{ ts: number; actor: string; action: string; taskId?: string; from?: string; to?: string; detail?: string }>> {
+): Promise<TeamOperationEntry[]> {
   try {
     const raw = await readFile(join(stateRoot, teamId, 'operations.jsonl'), 'utf8')
     const lines = raw.split('\n').filter((line) => line.trim() !== '')
-    return lines.slice(-limit).reverse().map((line) => JSON.parse(line) as {
-      ts: number; actor: string; action: string; taskId?: string; from?: string; to?: string; detail?: string
-    })
+    return lines.slice(-limit).reverse().map((line) => JSON.parse(line) as TeamOperationEntry)
   } catch {
     return []
   }
@@ -120,7 +161,7 @@ const OPERATIONS_LOG_MAX_BYTES = 1_000_000
 export async function appendTeamOperation(
   stateRoot: string,
   teamId: string,
-  entry: { actor: string; action: string; taskId?: string; from?: string; to?: string; detail?: string },
+  entry: Omit<TeamOperationEntry, 'ts'>,
 ): Promise<void> {
   try {
     const dir = join(stateRoot, teamId)
@@ -453,6 +494,7 @@ function isTeamMember(value: unknown): value is TeamMember {
     && typeof value['name'] === 'string'
     && value['name'].trim() !== ''
     && isOptionalString(value['role'])
+    && (value['context'] === undefined || value['context'] === 'fresh' || value['context'] === 'fork')
     && isOptionalString(value['provider'])
     && isOptionalString(value['model'])
     && isOptionalString(value['reasoningEffort'])
@@ -493,6 +535,17 @@ function isTeamTask(value: unknown): value is TeamTask {
     && isFiniteNumber(value['updatedAt'])
 }
 
+function isApprovalMeta(value: unknown): value is TeamApprovalMeta {
+  if (!isRecord(value)) return false
+  if (!isFiniteNumber(value['at'])) return false
+  if (value['via'] !== 'tool' && value['via'] !== 'web') return false
+  if (!isOptionalString(value['confirmation'])) return false
+  if (!isRecord(value['snapshot'])) return false
+  const snap = value['snapshot']
+  return Array.isArray(snap['members']) && snap['members'].every((m) => typeof m === 'string')
+    && Array.isArray(snap['tasks']) && snap['tasks'].every((t) => typeof t === 'string')
+}
+
 function isTeamState(value: unknown, expectedId: string): value is TeamState {
   if (!isRecord(value)) return false
   const shape = value['id'] === expectedId
@@ -513,6 +566,7 @@ function isTeamState(value: unknown, expectedId: string): value is TeamState {
       || value['planReviewState'] === 'awaiting_review'
       || value['planReviewState'] === 'awaiting_feedback')
     && (value['approvedAt'] === undefined || isFiniteNumber(value['approvedAt']))
+    && (value['approval'] === undefined || isApprovalMeta(value['approval']))
     && (value['halted'] === undefined || typeof value['halted'] === 'boolean')
     && (value['haltedAt'] === undefined || isFiniteNumber(value['haltedAt']))
   if (!shape) return false
@@ -615,6 +669,7 @@ export function describeTeamStateError(value: unknown, expectedId: string): stri
     return `planReviewState ${JSON.stringify(value['planReviewState'])} is unrecognized (expected "awaiting_review" or "awaiting_feedback")`
   }
   if (value['approvedAt'] !== undefined && !isFiniteNumber(value['approvedAt'])) return 'approvedAt must be a finite number'
+  if (value['approval'] !== undefined && !isApprovalMeta(value['approval'])) return 'approval must be a valid approval metadata object'
   if (value['halted'] !== undefined && typeof value['halted'] !== 'boolean') return 'halted must be a boolean'
   if (value['haltedAt'] !== undefined && !isFiniteNumber(value['haltedAt'])) return 'haltedAt must be a finite number'
   const staged = value['phase'] === 'staged'
@@ -894,6 +949,23 @@ export async function findTeamByCaptain(
   const team = await findTeamByParticipant(stateRoot, captainSessionId)
   if (team !== undefined && team.captainSessionId !== captainSessionId) return undefined
   return team
+}
+
+/**
+ * Fast synchronous check for whether a session currently participates in any
+ * active team, used by the on-demand system-prompt section provider.
+ */
+export function hasActiveTeamForSessionSync(stateRoot: string, sessionId: string): boolean {
+  if (sessionId === '') return false
+  try {
+    const raw = readFileSync(join(stateRoot, INDEX_FILE), 'utf8')
+    const parsed = JSON.parse(raw) as { captains?: Record<string, string>; members?: Record<string, string> }
+    const teamId = parsed.captains?.[sessionId] ?? parsed.members?.[sessionId]
+    if (typeof teamId !== 'string' || teamId === '') return false
+    return existsSync(join(stateRoot, teamId, 'team.json'))
+  } catch {
+    return false
+  }
 }
 
 /** Remove a team's whole directory (members should be interrupted first). */

@@ -21,7 +21,7 @@
  * Windows-tolerant retry.
  * @module dsh-teams-x/state
  */
-import { type TeamMember, type TeamMessage, type TeamState, type TeamTask } from './types.ts';
+import { type TeamMember, type TeamMessage, type TeamOperationEntry, type TeamState, type TeamTask } from './types.ts';
 /** Mailbox key of the captain. */
 export declare const CAPTAIN_KEY = "captain";
 /** Outputs above this size spill to an artifact file; team.json keeps a preview. */
@@ -42,6 +42,17 @@ export declare function writeTaskArtifact(stateRoot: string, teamId: string, tas
         bytes: number;
     };
 }>;
+/**
+ * Read a persisted task artifact safely from `<stateRoot>/<teamId>/artifacts/`.
+ * Accepts either a plain filename (`t1-a1.txt`) or `artifacts/t1-a1.txt` and
+ * rejects any path traversal, slashes, or null bytes.
+ */
+export declare function readTaskArtifact(stateRoot: string, teamId: string, fileName: string, maxChars?: number): Promise<{
+    file: string;
+    content: string;
+    bytes: number;
+    truncated: boolean;
+}>;
 /** Append one progress note to an open attempt, dropping the oldest beyond the cap. */
 export declare function appendTaskProgress(task: TeamTask, text: string): void;
 /**
@@ -49,15 +60,7 @@ export declare function appendTaskProgress(task: TeamTask, text: string): void;
  * (newest first). Missing or corrupt logs yield an empty list — the
  * operation log is observability, never authority.
  */
-export declare function readTeamOperations(stateRoot: string, teamId: string, limit?: number): Promise<Array<{
-    ts: number;
-    actor: string;
-    action: string;
-    taskId?: string;
-    from?: string;
-    to?: string;
-    detail?: string;
-}>>;
+export declare function readTeamOperations(stateRoot: string, teamId: string, limit?: number): Promise<TeamOperationEntry[]>;
 /**
  * Append one structured operation record to `<teamId>/operations.jsonl`.
  * This is the plugin's own observability channel (the host logger does not
@@ -65,14 +68,7 @@ export declare function readTeamOperations(stateRoot: string, teamId: string, li
  * action, and target, so stalls and takeover flows can be reconstructed
  * without hand-reading team.json. Failures never affect the main flow.
  */
-export declare function appendTeamOperation(stateRoot: string, teamId: string, entry: {
-    actor: string;
-    action: string;
-    taskId?: string;
-    from?: string;
-    to?: string;
-    detail?: string;
-}): Promise<void>;
+export declare function appendTeamOperation(stateRoot: string, teamId: string, entry: Omit<TeamOperationEntry, 'ts'>): Promise<void>;
 /**
  * Whether cross-process file locking is enabled. On by default since v0.3:
  * concurrent dsh processes sharing one state root are a real scenario
@@ -141,6 +137,11 @@ export declare function listAllTeams(stateRoot: string): Promise<TeamState[]>;
 export declare function findTeamByParticipant(stateRoot: string, agentSessionId: string): Promise<TeamState | undefined>;
 /** Find the team owned by one captain session (at most one per captain). */
 export declare function findTeamByCaptain(stateRoot: string, captainSessionId: string): Promise<TeamState | undefined>;
+/**
+ * Fast synchronous check for whether a session currently participates in any
+ * active team, used by the on-demand system-prompt section provider.
+ */
+export declare function hasActiveTeamForSessionSync(stateRoot: string, sessionId: string): boolean;
 /** Remove a team's whole directory (members should be interrupted first). */
 export declare function removeTeamDir(stateRoot: string, teamId: string): Promise<void>;
 /**

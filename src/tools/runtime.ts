@@ -1,53 +1,48 @@
 /**
- * The `teamsx_*` model-facing tools.
- *
- * The captain (the agent that created the team) orchestrates: members are
- * continuable subagents it spawns and wakes. Members share the same tools
- * and drive their own task state: create team (staged by default) →
- * add members → create tasks with dependencies → claim/assign → work →
- * report → status → delete.
- * @module dsh-teams-x/tools
+ * Shared runtime and state-mutation operations for the 6 converged TeamsX v2
+ * tools and the Web surface.
+ * @module dsh-teams-x/tools/runtime
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { readTokenUsage, releaseActivations } from './compat.ts'
-import { teamsXNoticeSource } from './message-source.ts'
+import { readTokenUsage, releaseActivations } from '../compat.ts'
+import { teamsXNoticeSource } from '../message-source.ts'
 import {
-  appendTaskProgress,
-  appendTeamOperation,
-  writeTaskArtifact,
   acknowledgeMailbox,
   appendMailbox,
+  appendTaskProgress,
+  appendTeamOperation,
   archiveTeamDir,
   beginTaskAttempt,
+  buildMemberByNameIndex,
+  cancelUnfinishedTask,
   CAPTAIN_KEY,
   createMessage,
   createTeamDir,
-  findTeamByParticipant,
-  listTeamsForParticipant,
-  buildMemberByNameIndex,
-  cancelUnfinishedTask,
   findMemberByName,
+  findTeamByParticipant,
   invalidateTaskAttempt,
+  listTeamsForParticipant,
+  readTaskArtifact,
   readTeam,
-  recordRetiredMemberIds,
-  releaseMailboxDelivery,
-  reindexTeam,
   readUnreadMailbox,
+  recordRetiredMemberIds,
+  reindexTeam,
+  releaseMailboxDelivery,
   sanitizeKey,
   stateRootDiagnostics,
   unsatisfiedDependencies,
   withTeamLock,
+  writeTaskArtifact,
   writeTeam,
-} from './state.ts'
-import { appendTeamEvent, captainSessionOf, messageEventContent } from './events.ts'
+} from '../state.ts'
+import { appendTeamEvent, captainSessionOf, messageEventContent } from '../events.ts'
 import {
   evaluateQualityCompletion,
   isQualityKind,
@@ -55,15 +50,17 @@ import {
   taskKindOf,
   transitionError,
   validateCreateTask,
-} from './quality.ts'
+} from '../quality.ts'
 import {
   cancelSupersededRepairSiblings,
+  installTeamScheduler,
   verdictRequiresRepair,
-} from './scheduler.ts'
+  type RepairLoopConfig,
+} from '../scheduler.ts'
 import {
   deliverToMember,
-  installRetiredMemberGuard,
   installMemberSelectionRuntime,
+  installRetiredMemberGuard,
   interruptMember,
   memberActivity,
   resolveMemberLlmSelection,
@@ -71,56 +68,47 @@ import {
   steerCaptainReport,
   validateMemberLlmSelections,
   type MemberRuntimeConfig,
-} from './members.ts'
-import type { StagedPlanMutation } from './snapshot-types.ts'
-import type { AcceptanceResult, CommandResult, ReviewFinding, ReviewVerdict, TeamMember, TeamState, TeamTask } from './types.ts'
-import { TERMINAL_TASK_STATUSES } from './types.ts'
-import { installTeamScheduler } from './scheduler.ts'
+} from '../members.ts'
+import type { StagedPlanMutation } from '../snapshot-types.ts'
+import {
+  TERMINAL_TASK_STATUSES,
+  type AcceptanceResult,
+  type CommandResult,
+  type MemberContextMode,
+  type ReviewFinding,
+  type ReviewVerdict,
+  type TaskKind,
+  type TaskStatus,
+  type TeamMember,
+  type TeamState,
+  type TeamTask,
+} from '../types.ts'
 import {
   parseProfileInvocation,
   resolveTeamProfile,
-  resolveProfileTaskPlanning,
-  formatProfilesForPrompt,
   type NormalizedTeamProfile,
-} from './profiles.ts'
+  type TeamProfileConfig,
+} from '../profiles.ts'
 
 /** Resolved plugin config consumed by the tools. */
 export interface ToolsConfig {
-  /** State directory name under the captain's workspace. */
   stateDir: string
-  /** Member subagent provider name. */
   memberProvider: string
-  /** Optional member model override. */
   memberModel?: string
-  /** Prompt injected into member personas and assignments. */
   executionPrompt?: string
-  /** Plugin-wide fallback route. */
   fallback?: { provider: string; model: string }
-  /** Member delegation depth cap. */
   memberMaxDepth?: number
-  /** Team size cap (members). */
   maxMembers: number
-  /** Named team profile templates. */
-  profiles?: Record<string, import('./profiles.ts').TeamProfileConfig>
-  /** Automatic repair loop config. */
-  repairLoop?: import('./scheduler.ts').RepairLoopConfig
+  profiles?: Record<string, TeamProfileConfig>
+  repairLoop?: RepairLoopConfig
 }
 
-/** Re-exported from the zero-import snapshot module so the client editor can
- * share the exact mutation vocabulary without importing the host graph. */
-export type { StagedPlanMutation } from './snapshot-types.ts'
+export type { StagedPlanMutation } from '../snapshot-types.ts'
 
 /** Hard cap on one browser edit batch. */
 export const MAX_STAGED_PLAN_MUTATIONS = 64
 
-/**
- * Strict runtime validation for browser-supplied staged-plan mutations.
- *
- * Unknown actions MUST be rejected here: the batch runner's final else-branch
- * treats any unrecognized action as remove_member, so a typo from the web
- * plane must never reach it. The web route cannot rely on TypeScript for this
- * boundary — the payload arrives as parsed JSON.
- */
+/** Strict runtime validation for browser-supplied staged-plan mutations. */
 export function parseStagedPlanMutations(input: unknown): StagedPlanMutation[] {
   if (!Array.isArray(input) || input.length === 0) {
     throw new Error('at least one staged plan operation is required')
@@ -164,16 +152,16 @@ export function parseStagedPlanMutations(input: unknown): StagedPlanMutation[] {
           action: 'update_task' as const,
           taskId: nonEmpty(mutation['taskId'], 'taskId', index),
           subject: nonEmpty(mutation['subject'], 'subject', index),
-          assignee: optionalStringOrNull(mutation['assignee']),
           description: optionalStringOrNull(mutation['description']),
+          assignee: optionalStringOrNull(mutation['assignee']),
           dependencies: dependencies(mutation['dependencies'], index),
         }
       case 'add_task':
         return {
           action: 'add_task' as const,
           subject: nonEmpty(mutation['subject'], 'subject', index),
-          assignee: optionalStringOrNull(mutation['assignee']),
           description: optionalStringOrNull(mutation['description']),
+          assignee: optionalStringOrNull(mutation['assignee']),
           dependencies: dependencies(mutation['dependencies'], index),
         }
       case 'remove_task':
@@ -186,45 +174,47 @@ export function parseStagedPlanMutations(input: unknown): StagedPlanMutation[] {
   })
 }
 
+export interface ApproveOptions {
+  readonly via?: 'tool' | 'web'
+  readonly confirmation?: string
+}
+
+export interface EditPlanOptions {
+  readonly via?: 'tool' | 'web'
+}
+
 /** Runtime bridge shared by model-facing tools and the Web surface. */
 export interface TeamsXRuntime {
-  updateStagedPlan(captain: Agent, teamId: string, mutation: StagedPlanMutation, signal?: AbortSignal): Promise<TeamState>
-  updateStagedPlanBatch(captain: Agent, teamId: string, mutations: readonly StagedPlanMutation[], signal?: AbortSignal): Promise<TeamState>
-  approveStagedTeam(captain: Agent, teamId: string, signal?: AbortSignal): Promise<{ teamId: string; members: number; tasks: number }>
+  updateStagedPlan(captain: Agent, teamId: string, mutation: StagedPlanMutation, signal?: AbortSignal, opts?: EditPlanOptions): Promise<TeamState>
+  updateStagedPlanBatch(captain: Agent, teamId: string, mutations: readonly StagedPlanMutation[], signal?: AbortSignal, opts?: EditPlanOptions): Promise<TeamState>
+  approveStagedTeam(captain: Agent, teamId: string, signal?: AbortSignal, opts?: ApproveOptions): Promise<{ teamId: string; members: number; tasks: number }>
   continueStagedPlanning(captain: Agent, teamId: string): Promise<{ teamId: string; alreadyWaiting: boolean }>
   discardStagedTeam(captain: Agent, teamId: string): Promise<{ teamId: string }>
 }
 
-/** The caller agent, or a loud failure for non-agent callers. */
-function requireCaptain(exec: ToolRunContext): Agent {
+export function requireCaptain(exec: ToolRunContext): Agent {
   if (!exec.agent) {
     throw new Error('teamsx tools require a calling agent (exec.agent was undefined)')
   }
   return exec.agent
 }
 
-/** The captain's workspace directory (team state root parent). */
-function workspaceOf(agent: Agent): string {
+export function workspaceOf(agent: Agent): string {
   return agent.session.header.cwd ?? process.cwd()
 }
 
-/** Resolved absolute state root. */
-function stateRootOf(workspace: string, config: ToolsConfig): string {
+export function stateRootOf(workspace: string, config: ToolsConfig): string {
   return join(workspace, config.stateDir)
 }
 
-/** Process-local lock key scoped by workspace state root and team id. */
-function teamLockKey(stateRoot: string, teamId: string): string {
+export function teamLockKey(stateRoot: string, teamId: string): string {
   return `team:${stateRoot}:${teamId}`
 }
 
-/** Process-local lock key enforcing one active team per captain session. */
-function captainLockKey(stateRoot: string, captainId: string): string {
+export function captainLockKey(stateRoot: string, captainId: string): string {
   return `captain:${stateRoot}:${captainId}`
 }
 
-/** Append state-root diagnostics to an authorization miss, so a team that
- * exists on disk but fails validation never masquerades as "no team". */
 async function authorizationMissHint(stateRoot: string): Promise<string> {
   const diagnostics = await stateRootDiagnostics(stateRoot)
   if (diagnostics.length === 0) return ''
@@ -234,18 +224,16 @@ async function authorizationMissHint(stateRoot: string): Promise<string> {
   return ` State root ${stateRoot} contains: ${lines.join(', ')}.`
 }
 
-/** The team this captain currently leads, or a loud failure. */
-async function requireCaptainTeam(workspace: string, config: ToolsConfig, captain: Agent): Promise<TeamState> {
+export async function requireCaptainTeam(workspace: string, config: ToolsConfig, captain: Agent): Promise<TeamState> {
   const stateRoot = stateRootOf(workspace, config)
   const team = await findTeamByParticipant(stateRoot, captain.id)
   if (team === undefined || team.captainSessionId !== captain.id) {
-    throw new Error(`you are not leading any team yet — call teamsx_create first.${await authorizationMissHint(stateRoot)}`)
+    throw new Error(`you are not leading any team yet — call teamsx_team(action="create") first.${await authorizationMissHint(stateRoot)}`)
   }
   return team
 }
 
-/** The team this captain or active member currently participates in. */
-async function requireParticipantTeam(workspace: string, config: ToolsConfig, caller: Agent): Promise<TeamState> {
+export async function requireParticipantTeam(workspace: string, config: ToolsConfig, caller: Agent): Promise<TeamState> {
   const stateRoot = stateRootOf(workspace, config)
   const team = await findTeamByParticipant(stateRoot, caller.id)
   if (team === undefined) {
@@ -258,22 +246,19 @@ type ParticipantIdentity =
   | { kind: 'captain'; name: typeof CAPTAIN_KEY }
   | { kind: 'member'; name: string }
 
-/** Re-derive a caller's role from fresh state while holding the team lock. */
 function participantIdentityOf(team: TeamState, agentId: string): ParticipantIdentity | undefined {
   if (team.captainSessionId === agentId) return { kind: 'captain', name: CAPTAIN_KEY }
   const member = team.members.find((candidate) => candidate.id === agentId && candidate.status !== 'removed')
   return member === undefined ? undefined : { kind: 'member', name: member.name }
 }
 
-/** Fresh state for a team that still exists; never falls back to stale data. */
 async function requireFreshTeam(stateRoot: string, teamId: string): Promise<TeamState> {
   const fresh = await readTeam(stateRoot, teamId)
   if (fresh === undefined) throw new Error(`team "${teamId}" is no longer active`)
   return fresh
 }
 
-/** Fresh state with captain authorization rechecked inside the lock. */
-async function requireFreshCaptainTeam(
+export async function requireFreshCaptainTeam(
   stateRoot: string,
   teamId: string,
   captainId: string,
@@ -285,7 +270,6 @@ async function requireFreshCaptainTeam(
   return fresh
 }
 
-/** Fresh state and caller identity rechecked inside the lock. */
 async function requireFreshParticipant(
   stateRoot: string,
   teamId: string,
@@ -297,8 +281,7 @@ async function requireFreshParticipant(
   return { team: fresh, identity }
 }
 
-/** Look up one live (non-removed) member by display name. */
-function requireMember(team: TeamState, name: string): TeamMember {
+export function requireMember(team: TeamState, name: string): TeamMember {
   const index = buildMemberByNameIndex(team.members)
   const member = findMemberByName(index, name)
   if (member === undefined) {
@@ -307,8 +290,7 @@ function requireMember(team: TeamState, name: string): TeamMember {
   return member
 }
 
-/** Look up one task by id. */
-function requireTask(team: TeamState, taskId: string): TeamTask {
+export function requireTask(team: TeamState, taskId: string): TeamTask {
   const task = team.tasks.find((candidate) => candidate.id === taskId)
   if (task === undefined) {
     throw new Error(`no task "${taskId}" in team "${team.name}" — use teamsx_status to list tasks`)
@@ -316,7 +298,7 @@ function requireTask(team: TeamState, taskId: string): TeamTask {
   return task
 }
 
-function requireStagedTeam(team: TeamState): void {
+export function requireStagedTeam(team: TeamState): void {
   if (team.phase !== 'staged') {
     throw new Error(`team "${team.name}" is already running; its plan can no longer be edited`)
   }
@@ -328,7 +310,6 @@ function trimmedOptional(value: string | null | undefined): string | undefined {
   return trimmed === undefined || trimmed === '' ? undefined : trimmed
 }
 
-/** Validate references and cycles before a staged graph can be saved or run. */
 function validateStagedGraph(team: TeamState, requireRunnable: boolean): void {
   const members = team.members.filter((member) => member.status !== 'removed')
   if (requireRunnable && members.length === 0) throw new Error('add at least one member before approving the plan')
@@ -365,7 +346,6 @@ function memberOpenTask(team: TeamState, memberName: string, exceptTaskId?: stri
     && (task.status === 'claimed' || task.status === 'in_progress'))
 }
 
-/** Captain work is immediate: allow one unfinished takeover at a time. */
 function captainOpenTask(team: TeamState, exceptTaskId?: string): TeamTask | undefined {
   return team.tasks.find((task) => task.id !== exceptTaskId
     && (task.assignee === CAPTAIN_KEY || task.takenOverBy === 'captain')
@@ -389,12 +369,10 @@ async function waitForMemberIdle(ctx: Context, member: TeamMember, signal: Abort
   }
 }
 
-/** Stop every currently-resident member activation for one halted team. */
 async function stopTeamMemberActivations(
   ctx: Context,
   captain: Agent,
   members: readonly TeamMember[],
-  signal?: AbortSignal,
 ): Promise<void> {
   const activeMembers = members.filter((member) => member.id !== '' && member.status !== 'removed')
   const memberIds = activeMembers.map((member) => member.id as SessionId)
@@ -403,10 +381,7 @@ async function stopTeamMemberActivations(
   for (const memberId of memberIds) interruptMember(ctx, captain, memberId)
   try {
     await releaseActivations(ctx, captain, memberIds)
-    return
   } catch (error: unknown) {
-    // Do not claim the stop request succeeded when the runtime could not
-    // release all selected child activations.
     ctx.logger.warn(`teams-x: failed to drain halted members: ${String(error)}`)
     throw error
   }
@@ -417,8 +392,10 @@ export async function haltTeamWork(input: {
   stateRoot: string
   teamId: string
   captain: Agent
+  via?: 'tool' | 'web'
   signal?: AbortSignal
 }): Promise<{ teamName: string; cancelledTasks: number; alreadyHalted: boolean }> {
+  const via = input.via ?? 'web'
   const halted = await withTeamLock(teamLockKey(input.stateRoot, input.teamId), async () => {
     const fresh = await requireFreshCaptainTeam(input.stateRoot, input.teamId, input.captain.id)
     if (fresh.halted === true) {
@@ -443,6 +420,12 @@ export async function haltTeamWork(input: {
     fresh.halted = true
     fresh.haltedAt = now
     await writeTeam(input.stateRoot, fresh)
+    await appendTeamOperation(input.stateRoot, fresh.id, {
+      actor: via === 'web' ? 'user' : 'captain',
+      action: 'team-halted',
+      via,
+      detail: `${cancelledTasks} task(s) cancelled`,
+    })
     appendTeamEvent(input.ctx, captainSessionOf(input.ctx, fresh.captainSessionId, input.captain.session), 'teamsx/team-halted', {
       teamId: fresh.id,
       cancelledTasks,
@@ -454,15 +437,8 @@ export async function haltTeamWork(input: {
       members: fresh.members.filter((member) => member.id !== '' && member.status !== 'removed').map((member) => ({ ...member })),
     }
   })
-  // Persist the stop boundary first, then abort the Captain before draining
-  // children. Otherwise its current model turn can observe `halted`, call
-  // resume, and race the still-running HTTP stop request.
   input.captain.cancel({ kind: 'user' }, { keepInbox: true })
-  await stopTeamMemberActivations(input.ctx, input.captain, halted.members, input.signal)
-  // Interrupting a child emits a trailing subagent-settled notification that
-  // can start a fresh Captain turn after the first cancellation; close the
-  // stop boundary again once every child activation has drained. This
-  // double-cancel is defense-in-depth: missing it causes silent team resume.
+  await stopTeamMemberActivations(input.ctx, input.captain, halted.members)
   input.captain.cancel({ kind: 'user' }, { keepInbox: true })
   return {
     teamName: halted.teamName,
@@ -471,32 +447,182 @@ export async function haltTeamWork(input: {
   }
 }
 
-/** Context queued after the human rejects a staged plan. */
 export function stagedPlanDiscardContext(teamName: string): string {
   return [
     `The user discarded the staged TeamsX plan "${teamName}" from the pre-run review surface.`,
     'That decision is final for this draft: it has been archived, no members were created, and no tasks may run.',
-    'Do not call teamsx_create, teamsx_approve, or recreate a replacement team merely because the old team is no longer active.',
+    'Do not call teamsx_team (action="create" or "approve") or recreate a replacement team merely because the old team is no longer active.',
     'Wait for a later explicit user request. If the next user message is unrelated to TeamsX, answer it normally and do not start a team.',
   ].join('\n')
 }
 
-/** Context queued when the user returns a staged plan to chat for revision. */
 export function stagedPlanFeedbackContext(teamName: string): string {
   return [
     `The user selected "return to chat and revise" for the staged TeamsX plan "${teamName}".`,
     'The existing staged plan is still the only draft. Do not create a replacement team, approve it, spawn members, or start work in this turn.',
     'Ask the user one concise question about what should change, then stop and wait for their answer.',
-    'After the user answers, revise this same staged roster and DAG with one atomic teamsx_edit_plan call, summarize the revision, and wait for review again.',
+    'After the user answers, revise this same staged roster and DAG with one atomic teamsx_plan(action="edit_batch") call, summarize the revision, and wait for review again.',
   ].join('\n')
 }
 
-/**
- * Register every `teamsx_*` tool into the shared tools registry.
- * @param ctx - the plugin context (injects `tools`).
- * @param config - resolved tool config.
- */
-export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRuntime {
+export function parseFindings(value: unknown): ReviewFinding[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error('findings must be an array')
+  return value.map((item, index) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`findings[${index}] must be an object`)
+    }
+    const raw = item as Record<string, unknown>
+    if (typeof raw['id'] !== 'string' || raw['id'].trim() === '') throw new Error(`findings[${index}].id is required`)
+    if (raw['severity'] !== 'low' && raw['severity'] !== 'medium' && raw['severity'] !== 'high' && raw['severity'] !== 'blocker') {
+      throw new Error(`findings[${index}].severity is invalid`)
+    }
+    if (typeof raw['problem'] !== 'string' || raw['problem'].trim() === '') throw new Error(`findings[${index}].problem is required`)
+    if (typeof raw['requiredFix'] !== 'string' || raw['requiredFix'].trim() === '') throw new Error(`findings[${index}].requiredFix is required`)
+    return {
+      id: raw['id'].trim(),
+      severity: raw['severity'],
+      problem: raw['problem'],
+      requiredFix: raw['requiredFix'],
+      ...typeof raw['file'] === 'string' && raw['file'].trim() !== '' ? { file: raw['file'] } : {},
+      ...typeof raw['line'] === 'number' ? { line: raw['line'] } : {},
+      ...typeof raw['resolved'] === 'boolean' ? { resolved: raw['resolved'] } : {},
+    }
+  })
+}
+
+export function parseAcceptanceResults(value: unknown): AcceptanceResult[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error('acceptanceResults must be an array')
+  return value.map((item, index) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`acceptanceResults[${index}] must be an object`)
+    }
+    const raw = item as Record<string, unknown>
+    if (typeof raw['criterion'] !== 'string' || raw['criterion'].trim() === '') {
+      throw new Error(`acceptanceResults[${index}].criterion is required`)
+    }
+    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
+      throw new Error(`acceptanceResults[${index}].status must be "passed" or "failed"`)
+    }
+    return {
+      criterion: raw['criterion'],
+      status: raw['status'],
+      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
+    }
+  })
+}
+
+export function parseCommandResults(value: unknown): CommandResult[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error('commandsRun must be an array')
+  return value.map((item, index) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`commandsRun[${index}] must be an object`)
+    }
+    const raw = item as Record<string, unknown>
+    if (typeof raw['command'] !== 'string' || raw['command'].trim() === '') {
+      throw new Error(`commandsRun[${index}].command is required`)
+    }
+    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
+      throw new Error(`commandsRun[${index}].status must be "passed" or "failed"`)
+    }
+    return {
+      command: raw['command'],
+      status: raw['status'],
+      ...typeof raw['exitCode'] === 'number' ? { exitCode: raw['exitCode'] } : {},
+      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
+    }
+  })
+}
+
+export interface CreateTeamArgs {
+  name: string
+  description?: string
+  approval?: 'required' | 'automatic'
+  profile?: string
+}
+
+export interface AddMemberArgs {
+  name: string
+  role?: string
+  context?: MemberContextMode
+  provider?: string
+  model?: string
+  reasoning_effort?: string
+  executionPrompt?: string
+}
+
+export interface CreateTaskArgs {
+  subject: string
+  description?: string
+  dependencies?: string[]
+  assignee?: string
+  kind?: TaskKind
+  round?: number
+  objective?: string
+  inScope?: string[]
+  outOfScope?: string[]
+  acceptance?: string[]
+  verify?: string[]
+}
+
+export interface UpdateTaskArgs {
+  task_id: string
+  status?: Exclude<TaskStatus, 'pending' | 'claimed'>
+  output?: string
+  progress?: string
+  objective?: string
+  inScope?: string[]
+  outOfScope?: string[]
+  acceptance?: string[]
+  verify?: string[]
+  contractNote?: string
+  attempt_id?: string
+  verdict?: ReviewVerdict
+  findings?: unknown
+  changedPaths?: string[]
+  acceptanceResults?: unknown
+  commandsRun?: unknown
+}
+
+export interface EditBatchOperationArg {
+  action: 'update_member' | 'update_task' | 'add_task' | 'remove_task' | 'remove_member'
+  member_name?: string
+  task_id?: string
+  subject?: string
+  description?: string
+  assignee?: string
+  dependencies?: string[]
+  role?: string
+  provider?: string
+  model?: string
+  reasoning_effort?: string
+  execution_prompt?: string
+}
+
+export interface TeamsXOperations {
+  readonly ctx: Context
+  readonly config: ToolsConfig
+  readonly runtime: TeamsXRuntime
+  createTeam(captain: Agent, args: CreateTeamArgs): Promise<{ team_id: string; team_name: string; state_dir: string; phase: string }>
+  approveTeam(captain: Agent, confirmation: string, signal?: AbortSignal): Promise<{ status: string; team_id: string; members: number; tasks: number }>
+  haltTeam(captain: Agent, signal?: AbortSignal): Promise<{ status: string; team_id: string; team_name: string; cancelled_tasks: number; already_halted: boolean }>
+  resumeTeam(captain: Agent, reason: string): Promise<{ status: string; team_id: string; reason: string }>
+  deleteTeam(captain: Agent, signal?: AbortSignal): Promise<{ deleted: boolean; team_name: string }>
+  addMember(captain: Agent, args: AddMemberArgs, signal?: AbortSignal): Promise<{ member_name: string; member_id: string; provider: string; model: string; reasoning_effort?: string; context?: MemberContextMode; status: string; phase: string }>
+  removeMember(captain: Agent, memberName: string, signal?: AbortSignal): Promise<{ member_name: string; status: string; requeued_tasks: string[] }>
+  createTask(captain: Agent, args: CreateTaskArgs): Promise<{ task_id: string; subject: string; status: string; assignee?: string }>
+  editPlanBatch(captain: Agent, operations: readonly EditBatchOperationArg[], signal?: AbortSignal): Promise<{ status: string; team_id: string; members: number; tasks: number; graph: string[] }>
+  claimTask(caller: Agent, args: { task_id: string; assignee?: string }): Promise<{ task_id: string; status: string; assignee: string; attempt: number; attempt_id?: string }>
+  updateTask(caller: Agent, args: UpdateTaskArgs): Promise<{ task_id: string; taskKind: TaskKind; taskVerdict?: ReviewVerdict; status: string; output?: string; attempt: number; attempt_id?: string }>
+  reassignTask(captain: Agent, args: { task_id: string; assignee: string; reason?: string }, signal?: AbortSignal): Promise<{ task_id: string; previous_assignee: string; assignee: string; status: string; attempt: number; attempt_id?: string }>
+  sendMessage(caller: Agent, args: { to: string; content: string; from?: string }, signal?: AbortSignal): Promise<{ message_id: string; from: string; to: string; delivered: string }>
+  getStatus(caller: Agent): Promise<Record<string, unknown>>
+  readArtifact(caller: Agent, args: { file?: string; task_id?: string; max_chars?: number }): Promise<{ team_id: string; file: string; bytes: number; truncated: boolean; content: string }>
+}
+
+export function createTeamsXOperations(ctx: Context, config: ToolsConfig): TeamsXOperations {
   installRetiredMemberGuard(ctx, config.stateDir)
   const scheduler = installTeamScheduler(ctx, {
     stateDir: config.stateDir,
@@ -514,8 +640,15 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
     fallback: config.fallback,
   })
 
-  const updateStagedPlanBatch: TeamsXRuntime['updateStagedPlanBatch'] = async (captain, teamId, mutations, signal) => {
+  const updateStagedPlanBatch: TeamsXRuntime['updateStagedPlanBatch'] = async (
+    captain,
+    teamId,
+    mutations,
+    signal,
+    opts,
+  ) => {
     if (mutations.length === 0) throw new Error('at least one staged plan operation is required')
+    const via = opts?.via ?? 'web'
     const workspace = workspaceOf(captain)
     const stateRoot = stateRootOf(workspace, config)
     return withTeamLock(teamLockKey(stateRoot, teamId), async () => {
@@ -584,33 +717,42 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
       validateStagedGraph(fresh, false)
       fresh.planReviewState = 'awaiting_review'
       await writeTeam(stateRoot, fresh)
+      await appendTeamOperation(stateRoot, fresh.id, {
+        actor: via === 'web' ? 'user' : 'captain',
+        action: 'plan-edited',
+        via,
+        detail: `${mutations.length} edit(s): ${mutations.map((m) => m.action).join(', ')}`,
+      })
       return fresh
     })
   }
 
-  const updateStagedPlan: TeamsXRuntime['updateStagedPlan'] = async (captain, teamId, mutation, signal) => (
-    updateStagedPlanBatch(captain, teamId, [mutation], signal)
+  const updateStagedPlan: TeamsXRuntime['updateStagedPlan'] = async (captain, teamId, mutation, signal, opts) => (
+    updateStagedPlanBatch(captain, teamId, [mutation], signal, opts)
   )
 
-  const approveStagedTeam: TeamsXRuntime['approveStagedTeam'] = async (captain, teamId, signal) => {
+  const approveStagedTeam: TeamsXRuntime['approveStagedTeam'] = async (captain, teamId, signal, opts) => {
+    const via = opts?.via ?? 'web'
+    const confirmation = trimmedOptional(opts?.confirmation)
     const workspace = workspaceOf(captain)
     const stateRoot = stateRootOf(workspace, config)
     const runSignal = signal ?? new AbortController().signal
     const approved = await withTeamLock(teamLockKey(stateRoot, teamId), async () => {
       const fresh = await requireFreshCaptainTeam(stateRoot, teamId, captain.id)
       requireStagedTeam(fresh)
-      // A staged removal has no child session to retain in history. Drop
-      // those placeholders before transitioning to the stricter running shape.
       fresh.members = fresh.members.filter((member) => member.status !== 'removed')
       validateStagedGraph(fresh, true)
       const spawned: TeamMember[] = []
       try {
         const selections = new Map<TeamMember, Awaited<ReturnType<typeof resolveMemberLlmSelection>>>()
         for (const member of fresh.members) {
-          if (member.id !== '') continue
+          if (member.id !== '') {
+            throw new Error(`staged member "${member.name}" was already spawned`)
+          }
           const selection = await resolveMemberLlmSelection(ctx, captain, {
             provider: member.provider,
             model: member.model,
+            defaultModel: config.memberModel,
             reasoningEffort: member.reasoningEffort,
             fallback: member.fallback ?? config.fallback,
           }, runSignal)
@@ -619,8 +761,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           member.model = selection.model
           member.reasoningEffort = selection.reasoningEffort
         }
-        // This is the approval commit barrier: resolve and validate the whole
-        // final roster before spawning even the first durable child.
         await validateMemberLlmSelections(ctx, [...selections.values()], runSignal)
         for (const [member, selection] of selections) {
           await spawnMember(
@@ -641,9 +781,25 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         }
         fresh.phase = 'running'
         delete fresh.planReviewState
-        fresh.approvedAt = Date.now()
+        const now = Date.now()
+        fresh.approvedAt = now
+        fresh.approval = {
+          at: now,
+          via,
+          ...(confirmation !== undefined ? { confirmation } : {}),
+          snapshot: {
+            members: fresh.members.map((m) => m.name),
+            tasks: fresh.tasks.map((t) => t.id),
+          },
+        }
         await writeTeam(stateRoot, fresh)
         await reindexTeam(stateRoot, fresh)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: via === 'web' ? 'user' : 'captain',
+          action: 'team-approved',
+          via,
+          detail: `${fresh.members.length} members, ${fresh.tasks.length} tasks${confirmation !== undefined ? ` — ${confirmation.slice(0, 120)}` : ''}`,
+        })
         appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/team-approved', {
           teamId: fresh.id,
           members: fresh.members.length,
@@ -661,8 +817,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
     try {
       await scheduler.kickTeam(workspace, teamId, captain)
     } catch (error: unknown) {
-      // Approval is already durably committed. A transient wake-up failure is
-      // recoverable by the next status/member lifecycle kick.
       ctx.logger.warn(`teams-x: post-approval kick failed for "${teamId}": ${String(error)}`)
     }
     return approved
@@ -679,12 +833,15 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
       }
       fresh.planReviewState = 'awaiting_feedback'
       await writeTeam(stateRoot, fresh)
+      await appendTeamOperation(stateRoot, fresh.id, {
+        actor: 'user',
+        action: 'plan-feedback-requested',
+        via: 'web',
+      })
       return { teamName: fresh.name, alreadyWaiting: false }
     })
     if (prepared.alreadyWaiting) return { teamId, alreadyWaiting: true }
 
-    // End any planning turn still producing tool calls; the follow-up hint is
-    // queued as the next turn so it cannot race ahead and recreate the team.
     captain.cancel({ kind: 'user' }, { keepInbox: true })
     try {
       captain.followup(createUserMessage({
@@ -692,8 +849,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         source: teamsXNoticeSource(`Plan "${prepared.teamName}" returned for revision`),
       }))
     } catch (error: unknown) {
-      // Do not leave the durable UI in a false waiting state when the live
-      // captain disappeared between lookup and delivery.
       await withTeamLock(teamLockKey(stateRoot, teamId), async () => {
         const fresh = await requireFreshCaptainTeam(stateRoot, teamId, captain.id)
         requireStagedTeam(fresh)
@@ -713,17 +868,17 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
     const discarded = await withTeamLock(teamLockKey(stateRoot, teamId), async () => {
       const fresh = await requireFreshCaptainTeam(stateRoot, teamId, captain.id)
       requireStagedTeam(fresh)
+      await appendTeamOperation(stateRoot, fresh.id, {
+        actor: 'user',
+        action: 'plan-discarded',
+        via: 'web',
+      })
       appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/plan-discarded', {
         teamId: fresh.id,
       })
-      // A staged plan owns no child sessions. Archiving releases the captain
-      // immediately while retaining the rejected graph for later inspection.
       await archiveTeamDir(stateRoot, fresh.id)
       return { teamId: fresh.id, teamName: fresh.name }
     })
-    // Preserve this control fact for the next genuine user turn, then abort
-    // the still-running Captain turn. Without both operations a late model
-    // step can observe the missing active team and incorrectly recreate it.
     try {
       captain.inject(createUserMessage({
         content: [{ type: 'text', text: stagedPlanDiscardContext(discarded.teamName) }],
@@ -744,39 +899,12 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
     discardStagedTeam,
   }
 
-  // ── teamsx_create ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_create',
-    description: 'Create a team. Use approval=required for a two-phase plan: members and tasks remain unspawned/unclaimed until the user reviews the plan and explicitly approves it. approval=automatic starts immediately (members still need to be added). Pass profile=template-name to instantiate from a configured template.',
-    parameters: {
-      name: { type: 'string', required: true, description: 'Name for the new team (used as its stable id).' },
-      description: { type: 'string', description: 'Team purpose / the goal the team will work on. Can include profile=template-name to use a configured template.' },
-      approval: {
-        type: 'string',
-        enum: ['required', 'automatic'],
-        description: 'required stages the plan for explicit user review; automatic starts immediately. Defaults to automatic.',
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          team_id: { type: 'string', required: true },
-          team_name: { type: 'string', required: true },
-          state_dir: { type: 'string', required: true },
-          phase: { type: 'string', required: true },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: value.phase === 'staged'
-          ? `Team "${value.team_name}" plan created under ${value.state_dir}. It is staged: finish the roster and DAG, then wait for the user to approve it. Do not start or approve it yourself.`
-          : `Team "${value.team_name}" created (id ${value.team_id}) under ${value.state_dir}. You are the captain.`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
+  return {
+    ctx,
+    config,
+    runtime,
+
+    async createTeam(captain, args) {
       const workspace = workspaceOf(captain)
       const stateRoot = stateRootOf(workspace, config)
       const teamName = args.name.trim()
@@ -784,17 +912,14 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
       const teamId = sanitizeKey(teamName)
       const staged = args.approval === 'required'
 
-      // Parse profile invocation from description if present
       const invocation = parseProfileInvocation(args.description ?? '')
+      const requestedProfile = trimmedOptional(args.profile) ?? invocation.profile
       let profile: NormalizedTeamProfile | undefined
-      if (invocation.profile && config.profiles) {
-        profile = resolveTeamProfile(config.profiles, invocation.profile, config.maxMembers)
+      if (requestedProfile !== undefined) {
+        profile = resolveTeamProfile(config.profiles ?? {}, requestedProfile, config.maxMembers)
       }
 
       const created = await withTeamLock(captainLockKey(stateRoot, captain.id), async () => {
-        // Authoritative scan, not the reverse-index cache: the index can
-        // drift (restart, crash, hand edit) and silently waive the
-        // one-active-team-per-captain invariant.
         const current = await listTeamsForParticipant(stateRoot, captain.id)
         if (current.length > 0) {
           const names = current.map((team) => team.name).join('", "')
@@ -807,11 +932,11 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
             throw new Error(`team id "${teamId}" is taken by another captain — pick a different team name`)
           }
           const now = Date.now()
-          // Seed members and tasks from profile if provided
-          const members = profile?.members.map((m) => ({
+          const members: TeamMember[] = profile?.members.map((m) => ({
             id: '',
             name: m.name,
             role: m.role,
+            ...(m.context !== undefined ? { context: m.context } : {}),
             provider: m.provider,
             model: m.model,
             reasoningEffort: m.reasoningEffort,
@@ -821,7 +946,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
             status: 'idle' as const,
           })) ?? []
           const taskSeq = profile?.tasks.length ?? 0
-          const tasks = profile?.tasks.map((t) => ({
+          const tasks: TeamTask[] = profile?.tasks.map((t) => ({
             id: t.id,
             subject: t.subject,
             description: t.description,
@@ -844,6 +969,12 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
             ...staged ? { phase: 'staged' as const, planReviewState: 'awaiting_review' as const } : {},
           }
           await createTeamDir(stateRoot, state)
+          await appendTeamOperation(stateRoot, state.id, {
+            actor: 'captain',
+            action: 'team-created',
+            via: 'tool',
+            detail: `phase=${state.phase ?? 'running'}${profile !== undefined ? ` profile=${profile.name}` : ''}`,
+          })
           return state
         })
       })
@@ -858,8 +989,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         teamId: created.id,
         captainSessionId: captain.id,
         name: created.name,
-        // Automatic teams never emit team-approved, so the conversation card
-        // needs the phase right at creation.
         phase: staged ? 'staged' : 'running',
         ...created.description !== undefined ? { description: created.description } : {},
       })
@@ -870,66 +999,320 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         phase: created.phase ?? 'running',
       }
     },
-  }))
 
-  // ── teamsx_edit_plan ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_edit_plan',
-    description: 'Atomically revise the current staged TeamsX plan without spawning members or scheduling tasks. Use this when the user continues chatting to change a plan that is waiting for approval. Submit dependent edits in order (update downstream dependencies or assignees, then remove tasks, then remove unused members).',
-    parameters: {
-      operations: {
-        type: 'array',
-        required: true,
-        description: 'One atomic, ordered batch of staged-plan edits. If any operation is invalid, none of the edits are saved.',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            action: {
-              type: 'string',
-              required: true,
-              enum: ['update_member', 'update_task', 'add_task', 'remove_task', 'remove_member'],
-            },
-            member_name: { type: 'string', description: 'Member name for update_member or remove_member.' },
-            task_id: { type: 'string', description: 'Task id for update_task or remove_task.' },
-            subject: { type: 'string', description: 'Required for add_task; optional replacement for update_task.' },
-            description: { type: 'string', description: 'Optional task description.' },
-            assignee: { type: 'string', description: 'Optional task assignee; an empty string moves it to the shared pool.' },
-            dependencies: { type: 'array', items: { type: 'string' }, description: 'Complete replacement dependency list for a task.' },
-            role: { type: 'string', description: 'Optional member role.' },
-            provider: { type: 'string', description: 'Optional member provider; requires model.' },
-            model: { type: 'string', description: 'Optional member model.' },
-            reasoning_effort: { type: 'string', description: 'Optional member reasoning effort.' },
-            execution_prompt: { type: 'string', description: 'Optional member-specific execution prompt.' },
-          },
-        },
-      },
+    async approveTeam(captain, confirmation, signal) {
+      if (confirmation.trim() === '') throw new Error('explicit user approval text is required')
+      const workspace = workspaceOf(captain)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const approved = await approveStagedTeam(captain, team.id, signal, { via: 'tool', confirmation })
+      return { status: 'running', team_id: approved.teamId, members: approved.members, tasks: approved.tasks }
     },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          status: { type: 'string', required: true },
-          team_id: { type: 'string', required: true },
-          members: { type: 'number', required: true },
-          tasks: { type: 'number', required: true },
-          graph: { type: 'array', items: { type: 'string' }, required: true },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: `Staged plan updated atomically (${value.members} members, ${value.tasks} tasks). No members were spawned and no tasks were scheduled.\n${value.graph.join('\n')}`,
-      }],
+
+    async haltTeam(captain, signal) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const res = await haltTeamWork({ ctx, stateRoot, teamId: team.id, captain, via: 'tool', signal })
+      return {
+        status: 'halted',
+        team_id: team.id,
+        team_name: res.teamName,
+        cancelled_tasks: res.cancelledTasks,
+        already_halted: res.alreadyHalted,
+      }
     },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
+
+    async resumeTeam(captain, reason) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const result = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        if (reason.trim() === '') throw new Error('a non-empty resume reason is required')
+        if (fresh.halted !== true) return { status: 'already_running', teamId: fresh.id }
+        fresh.halted = false
+        fresh.haltedAt = undefined
+        await writeTeam(stateRoot, fresh)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: 'captain',
+          action: 'team-resumed',
+          via: 'tool',
+          detail: reason,
+        })
+        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/team-resumed', {
+          teamId: fresh.id,
+          reason,
+        })
+        return { status: 'resumed', teamId: fresh.id }
+      })
+      if (result.status === 'resumed') await scheduler.kickTeam(workspace, team.id, captain)
+      return { status: result.status, team_id: result.teamId, reason }
+    },
+
+    async deleteTeam(captain, signal) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const runSignal = signal ?? new AbortController().signal
+      const members = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        const roster = fresh.members.map((member) => ({ ...member }))
+        for (const member of fresh.members) {
+          if (member.status === 'removed') continue
+          member.status = 'removed'
+          for (const task of fresh.tasks) {
+            if (task.assignee === member.name && !TERMINAL_TASK_STATUSES.includes(task.status)) {
+              invalidateTaskAttempt(task)
+            }
+          }
+        }
+        await writeTeam(stateRoot, fresh)
+        return roster
+      })
+      await recordRetiredMemberIds(stateRoot, members.map((member) => member.id))
+      for (const member of members) {
+        if (member.id === '') continue
+        interruptMember(ctx, captain, member.id)
+      }
+      const quiescence = await Promise.allSettled(members.map((member) => waitForMemberIdle(ctx, member, runSignal)))
+      for (const result of quiescence) {
+        if (result.status === 'rejected') {
+          ctx.logger.warn(`teams-x: member did not quiesce cleanly before team archive: ${String(result.reason)}`)
+        }
+      }
+      await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: 'captain',
+          action: 'team-deleted',
+          via: 'tool',
+        })
+        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/team-deleted', {
+          teamId: fresh.id,
+        })
+        await archiveTeamDir(stateRoot, fresh.id)
+      })
+      return { deleted: true, team_name: team.name }
+    },
+
+    async addMember(captain, args, signal) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const runSignal = signal ?? new AbortController().signal
+      if (args.context !== undefined && args.context !== 'fresh' && args.context !== 'fork') {
+        throw new Error(`member context "${String(args.context)}" is invalid (expected "fresh" or "fork")`)
+      }
+      const created = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        const memberName = args.name.trim()
+        if (memberName === '') throw new Error('member name must not be empty')
+        const memberKey = sanitizeKey(memberName)
+        if (memberKey === CAPTAIN_KEY) {
+          throw new Error(`member name "${args.name}" is reserved for the captain`)
+        }
+        if (fresh.members.some((candidate) => sanitizeKey(candidate.name) === memberKey)) {
+          throw new Error(`member name "${args.name}" has already been used in team "${fresh.name}"`)
+        }
+        if (fresh.members.filter((candidate) => candidate.status !== 'removed').length >= config.maxMembers) {
+          throw new Error(`team "${fresh.name}" is at its member cap (${config.maxMembers})`)
+        }
+        const selection = await resolveMemberLlmSelection(ctx, captain, {
+          provider: args.provider,
+          model: args.model,
+          defaultModel: config.memberModel,
+          reasoningEffort: args.reasoning_effort,
+          fallback: config.fallback,
+        }, runSignal)
+        const member: TeamMember = {
+          id: '',
+          name: memberName,
+          role: args.role,
+          ...(args.context !== undefined ? { context: args.context } : {}),
+          provider: selection.provider,
+          model: selection.model,
+          reasoningEffort: selection.reasoningEffort,
+          executionPrompt: trimmedOptional(args.executionPrompt),
+          ...selection.fallback !== undefined ? { fallback: selection.fallback } : {},
+          joinedAt: Date.now(),
+          status: 'idle',
+        }
+        if (fresh.phase !== 'staged') {
+          await spawnMember(
+            ctx,
+            memberRuntime(),
+            memberSelections,
+            selection,
+            captain,
+            fresh,
+            member,
+            config.stateDir,
+            runSignal,
+          )
+        }
+        fresh.members.push(member)
+        try {
+          await writeTeam(stateRoot, fresh)
+          await reindexTeam(stateRoot, fresh)
+        } catch (error: unknown) {
+          if (member.id !== '') {
+            await recordRetiredMemberIds(stateRoot, [member.id]).catch(() => undefined)
+            interruptMember(ctx, captain, member.id)
+          }
+          throw error
+        }
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: 'captain',
+          action: 'member-added',
+          via: 'tool',
+          memberName: member.name,
+          detail: `role=${member.role ?? 'member'} context=${member.context ?? 'fresh'}`,
+        })
+        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/member-added', {
+          teamId: fresh.id,
+          memberId: member.id,
+          name: member.name,
+          ...member.role !== undefined ? { role: member.role } : {},
+        })
+        return {
+          member_name: member.name,
+          member_id: member.id,
+          provider: selection.provider,
+          model: selection.model,
+          ...selection.reasoningEffort === undefined ? {} : { reasoning_effort: selection.reasoningEffort },
+          ...member.context === undefined ? {} : { context: member.context },
+          status: member.status,
+          phase: fresh.phase ?? 'running',
+        }
+      })
+      await scheduler.kickMember(workspace, team.id, created.member_name, captain)
+      return created
+    },
+
+    async removeMember(captain, memberName, signal) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const runSignal = signal ?? new AbortController().signal
+      const revoked = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        const member = requireMember(fresh, memberName)
+        const requeued: string[] = []
+        for (const task of fresh.tasks) {
+          if (task.assignee !== member.name || task.status === 'completed') continue
+          invalidateTaskAttempt(task)
+          task.reassigning = false
+          requeued.push(task.id)
+        }
+        member.status = 'removed'
+        await writeTeam(stateRoot, fresh)
+        await reindexTeam(stateRoot, fresh)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: 'captain',
+          action: 'member-removed',
+          via: 'tool',
+          memberName: member.name,
+        })
+        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/member-removed', {
+          teamId: fresh.id,
+          memberId: member.id,
+        })
+        return { member: { ...member }, requeued }
+      })
+      if (revoked.member.id !== '') {
+        await recordRetiredMemberIds(stateRoot, [revoked.member.id])
+        interruptMember(ctx, captain, revoked.member.id)
+        await waitForMemberIdle(ctx, revoked.member, runSignal)
+      }
+      await scheduler.kickTeam(workspace, team.id, captain)
+      return {
+        member_name: revoked.member.name,
+        status: revoked.member.status,
+        requeued_tasks: revoked.requeued,
+      }
+    },
+
+    async createTask(captain, args) {
+      const workspace = workspaceOf(captain)
+      const stateRoot = stateRootOf(workspace, config)
+      const team = await requireCaptainTeam(workspace, config, captain)
+      const input = normalizeBlankOptionalTaskFields(args as unknown as Record<string, unknown>)
+      const created = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
+        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        if (fresh.halted === true) {
+          throw new Error('team is halted; call teamsx_team(action="resume") with a reason first')
+        }
+        const gate = validateCreateTask(fresh.tasks, {
+          subject: input['subject'] as string,
+          description: input['description'] as string | undefined,
+          dependencies: input['dependencies'] as string[] | undefined,
+          assignee: input['assignee'] as string | undefined,
+          kind: input['kind'] as TaskKind | undefined,
+          round: input['round'] as number | undefined,
+          objective: input['objective'] as string | undefined,
+          inScope: input['inScope'] as string[] | undefined,
+          outOfScope: input['outOfScope'] as string[] | undefined,
+          acceptance: input['acceptance'] as string[] | undefined,
+          verify: input['verify'] as string[] | undefined,
+        })
+        if (!gate.ok) throw new Error(gate.error ?? 'create_task rejected by quality gates')
+        if (args.assignee !== undefined) requireMember(fresh, args.assignee)
+        const kind = gate.kind
+        const task: TeamTask = {
+          id: `t${fresh.taskSeq + 1}`,
+          subject: args.subject,
+          description: input['description'] as string | undefined,
+          status: 'pending',
+          assignee: input['assignee'] as string | undefined,
+          dependencies: input['dependencies'] as string[] | undefined ?? [],
+          attempt: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          kind,
+          ...(input['round'] !== undefined ? { round: input['round'] as number } : {}),
+          ...(input['objective'] !== undefined ? { objective: input['objective'] as string } : {}),
+          ...(input['inScope'] !== undefined ? { inScope: input['inScope'] as string[] } : {}),
+          ...(input['outOfScope'] !== undefined ? { outOfScope: input['outOfScope'] as string[] } : {}),
+          ...(input['acceptance'] !== undefined ? { acceptance: input['acceptance'] as string[] } : {}),
+          ...(input['verify'] !== undefined ? { verify: input['verify'] as string[] } : {}),
+        }
+        fresh.taskSeq += 1
+        fresh.tasks.push(task)
+        await writeTeam(stateRoot, fresh)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: 'captain',
+          action: 'task-created',
+          via: 'tool',
+          taskId: task.id,
+          ...(task.assignee !== undefined ? { to: task.assignee } : {}),
+          detail: kind,
+        })
+        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/task-created', {
+          teamId: fresh.id,
+          taskId: task.id,
+          subject: task.subject,
+          dependencies: task.dependencies,
+          ...task.assignee !== undefined ? { assignee: task.assignee } : {},
+          kind: task.kind,
+        })
+        return {
+          task_id: task.id,
+          subject: task.subject,
+          status: task.status,
+          ...task.assignee !== undefined ? { assignee: task.assignee } : {},
+        }
+      })
+      await scheduler.kickTeam(workspace, team.id, captain)
+      return created
+    },
+
+    async editPlanBatch(captain, operations, signal) {
       const workspace = workspaceOf(captain)
       const team = await requireCaptainTeam(workspace, config, captain)
       requireStagedTeam(team)
-      if (args.operations.length === 0) throw new Error('at least one staged plan operation is required')
+      if (operations.length === 0) throw new Error('at least one staged plan operation is required')
 
-      const mutations: StagedPlanMutation[] = args.operations.map((operation, index) => {
+      const mutations: StagedPlanMutation[] = operations.map((operation, index) => {
         const label = `operation ${index + 1} (${operation.action})`
         if (operation.action === 'update_member') {
           const memberName = operation.member_name?.trim() ?? ''
@@ -978,7 +1361,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         if (memberName === '') throw new Error(`${label} requires member_name`)
         return { action: 'remove_member', memberName }
       })
-      const updated = await updateStagedPlanBatch(captain, team.id, mutations, exec.signal)
+      const updated = await updateStagedPlanBatch(captain, team.id, mutations, signal, { via: 'tool' })
       return {
         status: 'staged',
         team_id: updated.id,
@@ -987,362 +1370,12 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         graph: updated.tasks.map((task) => `${task.id}: ${task.subject} -> ${task.assignee || 'shared'}${task.dependencies.length === 0 ? '' : `; depends on ${task.dependencies.join(', ')}`}`),
       }
     },
-  }))
 
-  // ── teamsx_approve ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_approve',
-    description: 'Approve and start a staged team plan. Call this only in response to an explicit user approval in a new user turn; never call it during the turn that created or edited the plan.',
-    parameters: {
-      confirmation: { type: 'string', required: true, description: 'The user\'s explicit approval statement.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          status: { type: 'string', required: true },
-          team_id: { type: 'string', required: true },
-          members: { type: 'number', required: true },
-          tasks: { type: 'number', required: true },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: `Team ${value.team_id} approved and running (${value.members} members, ${value.tasks} tasks).`,
-      }],
-    },
-    async execute(args, exec) {
-      if (args.confirmation.trim() === '') throw new Error('explicit user approval text is required')
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
-      const team = await requireCaptainTeam(workspace, config, captain)
-      const approved = await approveStagedTeam(captain, team.id, exec.signal)
-      return { status: 'running', team_id: approved.teamId, members: approved.members, tasks: approved.tasks }
-    },
-  }))
-
-  // ── teamsx_add_member ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_add_member',
-    description: 'Add a member to the team roster. In a staged team this only adds an editable plan row and does not spawn a child; approval spawns the final configuration. In a running team it creates the durable continuable member immediately.',
-    parameters: {
-      name: { type: 'string', required: true, description: 'Unique member name inside the team.' },
-      role: { type: 'string', description: 'Role of the member (e.g. researcher, engineer, reviewer).' },
-      provider: { type: 'string', description: 'Optional LLM provider route. Requires model.' },
-      model: { type: 'string', description: 'Optional model override. Omit for the captain\'s current model (or the configured memberModel default).' },
-      reasoning_effort: { type: 'string', description: 'Optional reasoning effort override, or "default" for the target model\'s default.' },
-      executionPrompt: { type: 'string', description: 'Optional member-specific execution prompt.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          member_name: { type: 'string', required: true },
-          member_id: { type: 'string', required: true },
-          provider: { type: 'string', required: true },
-          model: { type: 'string', required: true },
-          reasoning_effort: { type: 'string' },
-          status: { type: 'string', required: true },
-          phase: { type: 'string', required: true },
-        },
-      },
-      render: (args, value) => [{
-        type: 'text',
-        text: value.phase === 'staged'
-          ? `Member "${value.member_name}" added to the staged roster (${value.provider}/${value.model}); no child was spawned.`
-          : `Member "${value.member_name}" added (subagent id ${value.member_id}, ${value.provider}/${value.model}, status ${value.status}).`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
+    async reassignTask(captain, args, signal) {
       const workspace = workspaceOf(captain)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireCaptainTeam(workspace, config, captain)
-      const created = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        const memberName = args.name.trim()
-        if (memberName === '') throw new Error('member name must not be empty')
-        const memberKey = sanitizeKey(memberName)
-        if (memberKey === CAPTAIN_KEY) {
-          throw new Error(`member name "${args.name}" is reserved for the captain`)
-        }
-        if (fresh.members.some((candidate) => sanitizeKey(candidate.name) === memberKey)) {
-          throw new Error(`member name "${args.name}" has already been used in team "${fresh.name}"`)
-        }
-        if (fresh.members.filter((candidate) => candidate.status !== 'removed').length >= config.maxMembers) {
-          throw new Error(`team "${fresh.name}" is at its member cap (${config.maxMembers})`)
-        }
-        const selection = await resolveMemberLlmSelection(ctx, captain, {
-          provider: args.provider,
-          model: args.model,
-          defaultModel: config.memberModel,
-          reasoningEffort: args.reasoning_effort,
-          fallback: config.fallback,
-        }, exec.signal)
-        const member: TeamMember = {
-          id: '',
-          name: memberName,
-          role: args.role,
-          provider: selection.provider,
-          model: selection.model,
-          reasoningEffort: selection.reasoningEffort,
-          executionPrompt: trimmedOptional(args.executionPrompt),
-          ...selection.fallback !== undefined ? { fallback: selection.fallback } : {},
-          joinedAt: Date.now(),
-          status: 'idle',
-        }
-        if (fresh.phase !== 'staged') {
-          await spawnMember(
-            ctx,
-            memberRuntime(),
-            memberSelections,
-            selection,
-            captain,
-            fresh,
-            member,
-            config.stateDir,
-            exec.signal,
-          )
-        }
-        fresh.members.push(member)
-        try {
-          await writeTeam(stateRoot, fresh)
-          await reindexTeam(stateRoot, fresh)
-        } catch (error: unknown) {
-          // The continuable child is already live, but the durable team
-          // record never saw it. Retire the orphan and surface the failure.
-          if (member.id !== '') {
-            await recordRetiredMemberIds(stateRoot, [member.id]).catch(() => undefined)
-            interruptMember(ctx, captain, member.id)
-          }
-          throw error
-        }
-        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/member-added', {
-          teamId: fresh.id,
-          memberId: member.id,
-          name: member.name,
-          ...member.role !== undefined ? { role: member.role } : {},
-        })
-        return {
-          member_name: member.name,
-          member_id: member.id,
-          provider: selection.provider,
-          model: selection.model,
-          ...selection.reasoningEffort === undefined ? {} : { reasoning_effort: selection.reasoningEffort },
-          status: member.status,
-          phase: fresh.phase ?? 'running',
-        }
-      })
-      await scheduler.kickMember(workspace, team.id, created.member_name, captain)
-      return created
-    },
-  }))
-
-  // ── teamsx_remove_member ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_remove_member',
-    description: 'Remove a member safely: revoke its current attempts, return all unfinished owned tasks to the shared pending pool, interrupt its live turn, and mark it removed.',
-    parameters: {
-      name: { type: 'string', required: true, description: 'Name of the member to remove.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          member_name: { type: 'string', required: true },
-          status: { type: 'string', required: true },
-          requeued_tasks: { type: 'array', items: { type: 'string' }, required: true },
-        },
-      },
-      render: (args, value) => [{
-        type: 'text',
-        text: `Member "${value.member_name}" removed (status ${value.status}); requeued tasks: ${value.requeued_tasks.join(', ') || 'none'}.`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
-      const stateRoot = stateRootOf(workspace, config)
-      const team = await requireCaptainTeam(workspace, config, captain)
-      const revoked = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        const member = requireMember(fresh, args.name)
-        const requeued: string[] = []
-        for (const task of fresh.tasks) {
-          if (task.assignee !== member.name || task.status === 'completed') continue
-          invalidateTaskAttempt(task)
-          task.reassigning = false
-          requeued.push(task.id)
-        }
-        member.status = 'removed'
-        await writeTeam(stateRoot, fresh)
-        await reindexTeam(stateRoot, fresh)
-        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/member-removed', {
-          teamId: fresh.id,
-          memberId: member.id,
-        })
-        return { member: { ...member }, requeued }
-      })
-      if (revoked.member.id !== '') {
-        await recordRetiredMemberIds(stateRoot, [revoked.member.id])
-        interruptMember(ctx, captain, revoked.member.id)
-        await waitForMemberIdle(ctx, revoked.member, exec.signal)
-      }
-      await scheduler.kickTeam(workspace, team.id, captain)
-      return {
-        member_name: revoked.member.name,
-        status: revoked.member.status,
-        requeued_tasks: revoked.requeued,
-      }
-    },
-  }))
-
-  // ── teamsx_create_task ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_create_task',
-    description: 'Create a task in your team\'s task list. Every call must include a non-empty subject. Tasks can depend on other tasks: a task is only claimable once every dependency is completed. Optionally assign it to a member, who still claims it before working.',
-    parameters: {
-      subject: { type: 'string', required: true, description: 'Required non-empty title for this task.' },
-      description: { type: 'string', description: 'What needs to be done, in detail.' },
-      dependencies: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Task ids this task depends on (must be completed before this task can be claimed).',
-      },
-      assignee: { type: 'string', description: 'Optional member name this task is intended for.' },
-      kind: {
-        type: 'string',
-        enum: ['work', 'requirements', 'implementation', 'verification', 'review', 'repair', 'integration'],
-        description: 'Task kind. Defaults to work. Quality kinds require a contract (objective, acceptance, and for write kinds inScope+verify).',
-      },
-      round: { type: 'number', description: '1-based review / requirements / repair round.' },
-      objective: { type: 'string', description: 'Required non-empty objective for quality kinds.' },
-      inScope: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative POSIX paths this task may change.' },
-      outOfScope: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative POSIX paths this task must not change.' },
-      acceptance: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria. Required for quality kinds.' },
-      verify: { type: 'array', items: { type: 'string' }, description: 'Verification commands. Required for implementation/repair.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          task_id: { type: 'string', required: true },
-          subject: { type: 'string', required: true },
-          status: { type: 'string', required: true },
-          assignee: { type: 'string' },
-        },
-      },
-      render: (args, value) => [{
-        type: 'text',
-        text: `Task "${value.subject}" created as ${value.task_id} (status ${value.status}${value.assignee ? `, assigned to ${value.assignee}` : ''}).`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
-      const stateRoot = stateRootOf(workspace, config)
-      const team = await requireCaptainTeam(workspace, config, captain)
-      // Some models materialize optional parameters as "" instead of omitting
-      // them. Normalize blank optional fields to omitted before validation.
-      const input = normalizeBlankOptionalTaskFields(args as Record<string, unknown>)
-      const created = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        if (fresh.halted === true) {
-          throw new Error('team is halted; call teamsx_resume with a reason first')
-        }
-        const gate = validateCreateTask(fresh.tasks, {
-          subject: input.subject as string,
-          description: input.description as string | undefined,
-          dependencies: input.dependencies as string[] | undefined,
-          assignee: input.assignee as string | undefined,
-          kind: input.kind as import('./types.ts').TaskKind | undefined,
-          round: input.round as number | undefined,
-          objective: input.objective as string | undefined,
-          inScope: input.inScope as string[] | undefined,
-          outOfScope: input.outOfScope as string[] | undefined,
-          acceptance: input.acceptance as string[] | undefined,
-          verify: input.verify as string[] | undefined,
-        })
-        if (!gate.ok) throw new Error(gate.error ?? 'create_task rejected by quality gates')
-        if (args.assignee !== undefined) requireMember(fresh, args.assignee)
-        const kind = gate.kind
-        const task: TeamTask = {
-          id: `t${fresh.taskSeq + 1}`,
-          subject: args.subject,
-          description: input.description as string | undefined,
-          status: 'pending',
-          assignee: input.assignee as string | undefined,
-          dependencies: input.dependencies as string[] | undefined ?? [],
-          attempt: 0,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          kind,
-          ...(input.round !== undefined ? { round: input.round as number } : {}),
-          ...(input.objective !== undefined ? { objective: input.objective as string } : {}),
-          ...(input.inScope !== undefined ? { inScope: input.inScope as string[] } : {}),
-          ...(input.outOfScope !== undefined ? { outOfScope: input.outOfScope as string[] } : {}),
-          ...(input.acceptance !== undefined ? { acceptance: input.acceptance as string[] } : {}),
-          ...(input.verify !== undefined ? { verify: input.verify as string[] } : {}),
-        }
-        fresh.taskSeq += 1
-        fresh.tasks.push(task)
-        await writeTeam(stateRoot, fresh)
-        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/task-created', {
-          teamId: fresh.id,
-          taskId: task.id,
-          subject: task.subject,
-          dependencies: task.dependencies,
-          ...task.assignee !== undefined ? { assignee: task.assignee } : {},
-          kind: task.kind,
-        })
-        return {
-          task_id: task.id,
-          subject: task.subject,
-          status: task.status,
-          ...task.assignee !== undefined ? { assignee: task.assignee } : {},
-        }
-      })
-      await scheduler.kickTeam(workspace, team.id, captain)
-      return created
-    },
-  }))
-
-  // ── teamsx_reassign_task ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_reassign_task',
-    description: 'Atomically retry, reassign, or let the captain take over one ready unfinished/failed task. The old attempt is revoked before its member is interrupted, so late updates cannot overwrite the new owner. Use assignee="captain" only when you will finish that task in this turn.',
-    parameters: {
-      task_id: { type: 'string', required: true, description: 'Task to retry/reassign.' },
-      assignee: { type: 'string', required: true, description: 'Active member name, or "captain" for captain takeover.' },
-      reason: { type: 'string', description: 'Why the task is being retried or reassigned.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          task_id: { type: 'string', required: true },
-          previous_assignee: { type: 'string', required: true },
-          assignee: { type: 'string', required: true },
-          status: { type: 'string', required: true },
-          attempt: { type: 'number', required: true },
-          attempt_id: { type: 'string' },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: `Task ${value.task_id} reassigned ${value.previous_assignee || 'unassigned'} → ${value.assignee} (attempt ${value.attempt}, status ${value.status}).`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
-      const stateRoot = stateRootOf(workspace, config)
-      const team = await requireCaptainTeam(workspace, config, captain)
+      const runSignal = signal ?? new AbortController().signal
       const target = args.assignee.trim()
       if (target === '') throw new Error('reassignment assignee must not be empty')
 
@@ -1372,10 +1405,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           || task.assignee === undefined || task.assignee === CAPTAIN_KEY
           ? undefined
           : fresh.members.find((member) => member.name === task.assignee && member.status !== 'removed')
-        // 影子接管（v0.3）：队长接管成员任务时不再撤销成员 attempt、不再改写
-        // assignee——只打 takenOverBy 标记。成员保留提交权与续接能力，队长
-        // 回合结束（idle 边沿）自动归还，无需 reassign-back 往返
-        // （2026-09-13 实测：旧流程把 14:25 队长与 16:21 工程师双双锁在门外）。
         const shadowTakeover = target === CAPTAIN_KEY
           && task.assignee !== undefined && task.assignee !== CAPTAIN_KEY
         if (shadowTakeover) {
@@ -1407,7 +1436,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
       if (revoked.previousMember !== undefined) {
         interruptMember(ctx, captain, revoked.previousMember.id)
         try {
-          await waitForMemberIdle(ctx, revoked.previousMember, exec.signal)
+          await waitForMemberIdle(ctx, revoked.previousMember, runSignal)
         } catch (error: unknown) {
           quiescenceError = error
         }
@@ -1423,22 +1452,23 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         task.reassigning = false
         if (quiescenceError === undefined && target === CAPTAIN_KEY) {
           if (revoked.shadow) {
-            // 影子接管落地：attempt/assignee 不动，仅标记 + 置 in_progress
             task.takenOverBy = 'captain'
             if (task.status === 'pending') task.status = 'in_progress'
             task.updatedAt = Date.now()
           } else {
             beginTaskAttempt(task, CAPTAIN_KEY)
-            // The captain is already in the turn that requested takeover; there
-            // is no later member claim handshake to move claimed -> in_progress.
             task.status = 'in_progress'
             task.updatedAt = Date.now()
           }
         }
         await writeTeam(stateRoot, fresh)
-        void appendTeamOperation(stateRoot, team.id, {
-          actor: 'captain', action: revoked.shadow ? 'task-shadow-takeover' : 'task-reassigned',
-          taskId: task.id, from: revoked.previousAssignee, to: target,
+        await appendTeamOperation(stateRoot, team.id, {
+          actor: 'captain',
+          action: revoked.shadow ? 'task-shadow-takeover' : 'task-reassigned',
+          via: 'tool',
+          taskId: task.id,
+          from: revoked.previousAssignee,
+          to: target,
           ...(args.reason !== undefined ? { detail: args.reason } : {}),
         })
         appendTeamEvent(ctx, captain.session, 'teamsx/task-updated', {
@@ -1464,35 +1494,8 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         ...task.attemptId === undefined ? {} : { attempt_id: task.attemptId },
       }
     },
-  }))
 
-  // ── teamsx_claim_task ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_claim_task',
-    description: 'Claim one ready task for a member (or yourself). A member cannot own a second unfinished task. The returned attempt_id is required for that member\'s updates and becomes stale after retry/reassignment.',
-    parameters: {
-      task_id: { type: 'string', required: true, description: 'The task id to claim.' },
-      assignee: { type: 'string', description: 'Member to claim for (captain only; defaults to the task\'s assignee).' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          task_id: { type: 'string', required: true },
-          status: { type: 'string', required: true },
-          assignee: { type: 'string', required: true },
-          attempt: { type: 'number', required: true },
-          attempt_id: { type: 'string' },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: `Task ${value.task_id} claimed by ${value.assignee} (attempt ${value.attempt}${value.attempt_id ? `, attempt_id ${value.attempt_id}` : ''}, status ${value.status}).`,
-      }],
-    },
-    async execute(args, exec) {
-      const caller = requireCaptain(exec)
+    async claimTask(caller, args) {
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(workspace, config, caller)
@@ -1517,8 +1520,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           }
           assignee = identity.name
         }
-        // Authorization must happen before the idempotent return: another
-        // member must not receive a false success for somebody else's task.
         if (task.status === 'claimed' || task.status === 'in_progress') {
           if (assignee === undefined || task.assignee !== assignee) {
             throw new Error(`task ${task.id} is already claimed by "${task.assignee ?? 'nobody'}"`)
@@ -1552,8 +1553,11 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           status: task.status,
           assignee: task.assignee,
         })
-        void appendTeamOperation(stateRoot, team.id, {
-          actor: assignee, action: 'task-claimed', taskId: task.id,
+        await appendTeamOperation(stateRoot, team.id, {
+          actor: assignee,
+          action: 'task-claimed',
+          via: 'tool',
+          taskId: task.id,
           detail: `attempt ${task.attempt ?? 1}`,
         })
         return {
@@ -1565,125 +1569,15 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         }
       })
     },
-  }))
 
-  // ── teamsx_update_task ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_update_task',
-    description: 'Update a task status/output. Members must supply the current attempt_id returned by claim_task; stale attempts are rejected after takeover/reassignment. Terminal results are immutable. A captain must use reassign_task(assignee="captain") before updating member-owned work.',
-    parameters: {
-      task_id: { type: 'string', required: true, description: 'The task id to update.' },
-      status: {
-        type: 'string',
-        enum: ['in_progress', 'completed', 'failed', 'cancelled'],
-        description: 'New status.',
-      },
-      output: { type: 'string', description: 'Result summary; set when completing or failing. Outputs above 8000 chars are stored as an artifact file automatically (team.json keeps a preview).' },
-      progress: { type: 'string', description: 'Progress note for a long-running attempt. Appended to the task progress log (cap 20); visible on the panel. May be combined with status in one call — both are applied. Use on its own to log a note without changing status.' },
-      objective: { type: 'string', description: 'Captain re-contract: replacement objective (non-terminal tasks only).' },
-      inScope: { type: 'array', items: { type: 'string' }, description: 'Captain re-contract: replacement in-scope path list.' },
-      outOfScope: { type: 'array', items: { type: 'string' }, description: 'Captain re-contract: replacement out-of-scope list.' },
-      acceptance: { type: 'array', items: { type: 'string' }, description: 'Captain re-contract: replacement acceptance criteria.' },
-      verify: { type: 'array', items: { type: 'string' }, description: 'Captain re-contract: replacement verify commands.' },
-      contractNote: { type: 'string', description: 'Captain re-contract: why the contract changed (archived with the previous contract).' },
-      attempt_id: { type: 'string', description: 'Current execution capability returned by claim_task (required for members when present on the task).' },
-      verdict: {
-        type: 'string',
-        enum: ['pass', 'needs_revision', 'reject'],
-        description: 'Required for completing requirements/review. needs_revision and reject must fail the task.',
-      },
-      findings: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            id: { type: 'string', required: true },
-            severity: { type: 'string', enum: ['low', 'medium', 'high', 'blocker'], required: true },
-            problem: { type: 'string', required: true },
-            requiredFix: { type: 'string', required: true },
-            file: { type: 'string' },
-            line: { type: 'number' },
-            resolved: { type: 'boolean' },
-          },
-        },
-        description: 'Structured review findings. Required when verdict is needs_revision or reject.',
-      },
-      changedPaths: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Workspace-relative POSIX paths changed by this implementation/repair.',
-      },
-      acceptanceResults: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            criterion: { type: 'string', required: true },
-            status: { type: 'string', enum: ['passed', 'failed'], required: true },
-            evidence: { type: 'string' },
-          },
-        },
-        description: 'Acceptance evidence in contract order.',
-      },
-      commandsRun: {
-        type: 'array',
-        items: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            command: { type: 'string', required: true },
-            status: { type: 'string', enum: ['passed', 'failed'], required: true },
-            exitCode: { type: 'number' },
-            evidence: { type: 'string' },
-          },
-        },
-        description: 'Verification evidence in contract order.',
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          task_id: { type: 'string', required: true },
-          // dsh 0.1.5 validates tool output strictly against this schema
-          // (`additionalProperties: false`): every key the handler returns must
-          // be declared here, optional ones included. An undeclared `taskKind`
-          // made every update_task call fail on 0.1.5-rc.1 with
-          // `"value.taskKind" is not a declared property` (2026-09-10).
-          taskKind: {
-            type: 'string',
-            description: 'Task kind: "work" (default) or one of requirements/implementation/verification/review/repair/integration.',
-          },
-          taskVerdict: {
-            type: 'string',
-            enum: ['pass', 'needs_revision', 'reject'],
-            description: 'Review verdict; present only on tasks that carry one.',
-          },
-          status: { type: 'string', required: true },
-          output: { type: 'string' },
-          attempt: { type: 'number', required: true },
-          attempt_id: { type: 'string' },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: `Task ${value.task_id} attempt ${value.attempt} → ${value.status}${value.output !== undefined ? `\nOutput: ${value.output}` : ''}`,
-      }],
-    },
-    async execute(args, exec) {
-      const caller = requireCaptain(exec)
+    async updateTask(caller, args) {
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(workspace, config, caller)
-      const input = normalizeBlankOptionalTaskFields(args as Record<string, unknown>)
+      const input = normalizeBlankOptionalTaskFields(args as unknown as Record<string, unknown>)
       const updated = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const { team: fresh, identity } = await requireFreshParticipant(stateRoot, team.id, caller.id)
         const task = requireTask(fresh, args.task_id)
-        // 契约修订校验先于成员 attempt 守卫：成员发起修订时得到明确的
-        // "captain action" 拒绝，而不是误导性的 stale-attempt 错误。
         const contractRevisionRequested = args.objective !== undefined || args.inScope !== undefined
           || args.outOfScope !== undefined || args.acceptance !== undefined || args.verify !== undefined
         const contractRevisionOnly = contractRevisionRequested
@@ -1706,7 +1600,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           && task.takenOverBy !== 'captain'
           && task.assignee !== undefined
           && task.assignee !== CAPTAIN_KEY) {
-          throw new Error(`task ${task.id} is owned by member "${task.assignee}"; call teamsx_reassign_task with assignee="captain" first — shadow takeover keeps the member's submit rights, so no reassign-back is needed`)
+          throw new Error(`task ${task.id} is owned by member "${task.assignee}"; call teamsx_task(action="reassign", assignee="captain") first — shadow takeover keeps the member's submit rights, so no reassign-back is needed`)
         }
         if (identity.kind === 'member') {
           if (task.assignee !== identity.name) {
@@ -1724,15 +1618,13 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, caller.session), 'teamsx/task-progress', {
             teamId: fresh.id, taskId: task.id, text: args.progress,
           })
-          void appendTeamOperation(stateRoot, team.id, {
+          await appendTeamOperation(stateRoot, team.id, {
             actor: identity.kind === 'captain' ? 'captain' : identity.name,
-            action: 'task-progress', taskId: task.id, detail: args.progress.slice(0, 200),
+            action: 'task-progress',
+            via: 'tool',
+            taskId: task.id,
+            detail: args.progress.slice(0, 200),
           })
-          // A note on its own returns here, so it never adds a task-updated
-          // operation to the timeline. When the same call also carries a status
-          // or output, fall through instead: the note is already on the task and
-          // the main path persists it together with the transition, which is
-          // what a member marking work in_progress with a note expects.
           if (args.status === undefined && args.output === undefined) {
             await writeTeam(stateRoot, fresh)
             return {
@@ -1749,13 +1641,11 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           const sameStatus = args.status === undefined || args.status === task.status
           const sameOutput = args.output === undefined || args.output === task.output
           if (!sameStatus || !sameOutput) {
-            throw new Error(`terminal task ${task.id} is immutable; use teamsx_reassign_task to retry failed/cancelled work`)
+            throw new Error(`terminal task ${task.id} is immutable; use teamsx_task(action="reassign") to retry failed/cancelled work`)
           }
           return {
             task_id: task.id,
             taskKind: taskKindOf(task),
-            // Tool output must be lossless JSON on dsh >= 0.1.5: JSON.stringify
-            // drops `undefined` keys, so an unset verdict must be omitted.
             ...(task.verdict === undefined ? {} : { taskVerdict: task.verdict }),
             status: task.status,
             attempt: task.attempt ?? 0,
@@ -1763,16 +1653,14 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
             ...task.output !== undefined ? { output: task.output } : {},
           }
         }
-        // Blank optional list entries must not be persisted: they would brick
-        // the durable state on reload.
-        const findings = parseFindings(input.findings)
-        const acceptanceResults = parseAcceptanceResults(input.acceptanceResults)
-        const commandsRun = parseCommandResults(input.commandsRun)
-        const changedPaths = input.changedPaths as string[] | undefined
+        const findings = parseFindings(input['findings'])
+        const acceptanceResults = parseAcceptanceResults(input['acceptanceResults'])
+        const commandsRun = parseCommandResults(input['commandsRun'])
+        const changedPaths = input['changedPaths'] as string[] | undefined
         const gate = evaluateQualityCompletion(task, {
           status: args.status,
           output: args.output,
-          verdict: args.verdict as ReviewVerdict | undefined,
+          verdict: args.verdict,
           findings,
           changedPaths,
           acceptanceResults,
@@ -1785,7 +1673,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           if (transition !== undefined) throw new Error(transition)
           task.status = args.status
         }
-        // 终结态清空影子标记：接管语义只对进行中的工作有意义
         if (TERMINAL_TASK_STATUSES.includes(task.status)) task.takenOverBy = undefined
         if (args.output !== undefined) {
           const spilled = await writeTaskArtifact(stateRoot, team.id, task, args.output)
@@ -1815,36 +1702,37 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           const usage = readTokenUsage(ctx, caller.id)
           if (usage !== undefined) {
             task.usage = usage
-            // Latch the member's cumulative usage durably: the child session
-            // detaches once idle, so the snapshot's live read goes null — this
-            // record keeps the panel's token display alive between runs.
             const member = fresh.members.find((entry) => entry.id === caller.id)
             if (member !== undefined) member.usage = { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens }
           }
         }
-        if (args.verdict !== undefined) task.verdict = args.verdict as ReviewVerdict
+        if (args.verdict !== undefined) task.verdict = args.verdict
         if (findings !== undefined) task.findings = findings
         if (changedPaths !== undefined) task.changedPaths = changedPaths
         if (acceptanceResults !== undefined) task.acceptanceResults = acceptanceResults
         if (commandsRun !== undefined) task.commandsRun = commandsRun
         task.updatedAt = Date.now()
-        // 源任务成功完成时，级联取消仍在排队的同源 Repair 兄弟——否则它们会
-        // 变成就绪的重复工作（2026-09-13 实测 t5/t6 双悬置）。
         if (task.status === 'completed') {
           for (const sibling of cancelSupersededRepairSiblings(fresh.tasks, task.id)) {
             appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, caller.session), 'teamsx/task-updated', {
               teamId: fresh.id, taskId: sibling.id, status: sibling.status, output: sibling.output,
             })
-            void appendTeamOperation(stateRoot, team.id, {
-              actor: 'scheduler', action: 'repair-cancelled', taskId: sibling.id,
+            await appendTeamOperation(stateRoot, team.id, {
+              actor: 'scheduler',
+              action: 'repair-cancelled',
+              via: 'scheduler',
+              taskId: sibling.id,
               detail: `superseded by completion of ${task.id}`,
             })
           }
         }
-        void appendTeamOperation(stateRoot, team.id, {
+        await appendTeamOperation(stateRoot, team.id, {
           actor: identity.kind === 'captain' ? 'captain' : identity.name,
-          action: 'task-updated', taskId: task.id,
-          from: previousStatus, to: task.status,
+          action: 'task-updated',
+          via: 'tool',
+          taskId: task.id,
+          from: previousStatus,
+          to: task.status,
           ...(contractRevisionRequested ? { detail: 'contract revised' } : {}),
           ...(task.verdict !== undefined ? { detail: `verdict=${task.verdict}` } : {}),
         })
@@ -1870,56 +1758,34 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         }
       })
       await scheduler.kickTeam(workspace, team.id, team.captainSessionId === caller.id ? caller : undefined)
-      // Trigger repair loop for failed quality tasks
       if (isQualityKind(updated.taskKind) && verdictRequiresRepair(updated.taskVerdict)) {
         await scheduler.triggerRepairLoop(workspace, team.id, updated.task_id)
       }
       return updated
     },
-  }))
 
-  // ── teamsx_send_message ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_send_message',
-    description: 'Send a message to the captain or to a teammate. Messages go straight into the recipient\'s mailbox; when the recipient is online the plugin also schedules live delivery (member recipients get the message as their next turn; a running captain sees it at the nearest model step). Teammates talk to each other directly, no relay involved.',
-    parameters: {
-      to: { type: 'string', required: true, description: 'Recipient: "captain" or a member name.' },
-      content: { type: 'string', required: true, description: 'The message text.' },
-      from: { type: 'string', description: 'Sender (defaults to the caller; impersonation is rejected).' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          message_id: { type: 'string', required: true },
-          from: { type: 'string', required: true },
-          to: { type: 'string', required: true },
-          delivered: { type: 'string', required: true, description: 'live (accepted by the live captain), wake (member recipient woken), or mailbox (durable inbox only).' },
-        },
-      },
-      render: (args, value) => [{
-        type: 'text',
-        text: `Message ${value.message_id} ${value.from} → ${value.to} delivered via ${value.delivered}.`,
-      }],
-    },
-    async execute(args, exec) {
-      const caller = requireCaptain(exec)
+    async sendMessage(caller, args, signal) {
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const team = await requireParticipantTeam(workspace, config, caller)
+      const runSignal = signal ?? new AbortController().signal
       const to = args.to.trim()
       const prepared = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const { team: fresh, identity } = await requireFreshParticipant(stateRoot, team.id, caller.id)
         const from = identity.name
-        // `from` may only be the caller's own identity: impersonating another
-        // member (or the captain) would poison the mailbox and event records.
         if (args.from !== undefined && args.from !== from) {
-          throw new Error(`teamsx_send_message: "from" must be your own identity ("${from}"), not "${args.from}"`)
+          throw new Error(`teamsx_message: "from" must be your own identity ("${from}"), not "${args.from}"`)
         }
         if (to === CAPTAIN_KEY) {
           const message = { ...createMessage(from, CAPTAIN_KEY, args.content), deliveryClaimedAt: Date.now() }
           await appendMailbox(stateRoot, fresh.id, CAPTAIN_KEY, message)
+          await appendTeamOperation(stateRoot, fresh.id, {
+            actor: from,
+            action: 'message-sent',
+            via: 'tool',
+            to: CAPTAIN_KEY,
+            detail: args.content.slice(0, 120),
+          })
           appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, caller.session), 'teamsx/message-sent', {
             teamId: fresh.id,
             messageId: message.id,
@@ -1931,11 +1797,18 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           return { kind: 'captain' as const, fresh, identity, message, from }
         }
         if (fresh.halted === true) {
-          throw new Error(`team "${fresh.name}" is halted; call teamsx_resume before waking a member`)
+          throw new Error(`team "${fresh.name}" is halted; call teamsx_team(action="resume") before waking a member`)
         }
         const recipient = requireMember(fresh, to)
         const message = { ...createMessage(from, recipient.name, args.content), deliveryClaimedAt: Date.now() }
         await appendMailbox(stateRoot, fresh.id, recipient.name, message)
+        await appendTeamOperation(stateRoot, fresh.id, {
+          actor: from,
+          action: 'message-sent',
+          via: 'tool',
+          to: recipient.name,
+          detail: args.content.slice(0, 120),
+        })
         appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, caller.session), 'teamsx/message-sent', {
           teamId: fresh.id,
           messageId: message.id,
@@ -1947,8 +1820,6 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         return { kind: 'member' as const, fresh, identity, message, from, recipient }
       })
 
-      // Resolve the exact live captain only after releasing the state lock.
-      // The plugin mailbox is already durable if live delivery cannot proceed.
       const captain = ctx.agents.get(prepared.fresh.captainSessionId as SessionId)
       if (prepared.kind === 'captain') {
         let delivered: 'live' | 'mailbox' = 'mailbox'
@@ -1966,7 +1837,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
           ? args.content
           : `Message from team member ${prepared.from}:\n\n${args.content}`
         const text = `TeamsX state policy: inspect ${config.stateDir}/${prepared.fresh.id}/ read-only; never edit team.json or inbox files directly. Use teamsx_* tools for team state.\n\n${senderText}`
-        const accepted = await deliverToMember(ctx, captain, prepared.recipient.id, text, exec.signal)
+        const accepted = await deliverToMember(ctx, captain, prepared.recipient.id, text, runSignal)
         delivered = accepted ? 'wake' : 'mailbox'
         if (accepted) {
           await withTeamLock(teamLockKey(stateRoot, prepared.fresh.id), () => (
@@ -1986,19 +1857,8 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         delivered,
       }
     },
-  }))
 
-  // ── teamsx_status ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_status',
-    description: 'Team snapshot: members with live activity and tasks with status/assignee/dependencies/output. Captains also see every team mailbox; members see only their own inbox. Poll this to watch progress.',
-    parameters: {},
-    output: {
-      schema: { type: 'object', additionalProperties: true, properties: {} },
-      render: (_args, value) => [{ type: 'text', text: renderStatus(value) }],
-    },
-    async execute(_args, exec) {
-      const caller = requireCaptain(exec)
+    async getStatus(caller) {
       const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
       const located = await requireParticipantTeam(workspace, config, caller)
@@ -2015,6 +1875,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         .map((member) => ({
           name: member.name,
           role: member.role ?? '',
+          context: member.context ?? 'fresh',
           provider: member.provider ?? '',
           model: member.model ?? '',
           status: member.status,
@@ -2031,6 +1892,7 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
         reassigning: task.reassigning === true,
         kind: taskKindOf(task),
         findings_open: (task.findings ?? []).filter((finding) => finding.resolved !== true).length,
+        ...task.artifact !== undefined ? { artifact: task.artifact } : {},
         ...task.output !== undefined ? { output: task.output } : {},
       }))
       const mailboxWarnings: string[] = []
@@ -2087,204 +1949,29 @@ export function registerTeamsXTools(ctx: Context, config: ToolsConfig): TeamsXRu
       }
       return result
     },
-  }))
 
-  // ── teamsx_resume ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_resume',
-    description: 'Explicitly resume a halted team. Requires a non-empty reason. Does not recreate cancelled tasks; only still-pending work is scheduled.',
-    parameters: {
-      reason: { type: 'string', required: true, description: 'Why the team is being resumed.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          status: { type: 'string', required: true },
-          team_id: { type: 'string', required: true },
-          reason: { type: 'string', required: true },
-        },
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: value.status === 'already_running'
-          ? `Team ${value.team_id} is already running.`
-          : `Team ${value.team_id} resumed (${value.reason}).`,
-      }],
-    },
-    async execute(args, exec) {
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
+    async readArtifact(caller, args) {
+      const workspace = workspaceOf(caller)
       const stateRoot = stateRootOf(workspace, config)
-      const team = await requireCaptainTeam(workspace, config, captain)
-      const result = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        if (args.reason.trim() === '') throw new Error('a non-empty resume reason is required')
-        if (fresh.halted !== true) return { status: 'already_running', teamId: fresh.id }
-        fresh.halted = false
-        fresh.haltedAt = undefined
-        await writeTeam(stateRoot, fresh)
-        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/team-resumed', {
-          teamId: fresh.id,
-          reason: args.reason,
-        })
-        return { status: 'resumed', teamId: fresh.id }
-      })
-      if (result.status === 'resumed') await scheduler.kickTeam(workspace, team.id, captain)
-      return { status: result.status, team_id: result.teamId, reason: args.reason }
-    },
-  }))
-
-  // ── teamsx_delete ──
-  ctx.tools.register(defineTool({
-    name: 'teamsx_delete',
-    description: 'End your team: interrupts all members (best effort) and archives the team\'s state directory (team file, tasks, mailboxes) for later review. Use when the team\'s work is done or abandoned.',
-    parameters: {},
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          deleted: { type: 'boolean', required: true },
-          team_name: { type: 'string', required: true },
-        },
-      },
-      render: (args, value) => [{
-        type: 'text',
-        text: `Team "${value.team_name}" deleted.`,
-      }],
-    },
-    async execute(_args, exec) {
-      const captain = requireCaptain(exec)
-      const workspace = workspaceOf(captain)
-      const stateRoot = stateRootOf(workspace, config)
-      const team = await requireCaptainTeam(workspace, config, captain)
-      const members = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        // Include previously removed members so deleting a team also retires
-        // durable catalog entries left behind by remove_member.
-        const roster = fresh.members.map((member) => ({ ...member }))
-        for (const member of fresh.members) {
-          if (member.status === 'removed') continue
-          member.status = 'removed'
-          for (const task of fresh.tasks) {
-            if (task.assignee === member.name && !TERMINAL_TASK_STATUSES.includes(task.status)) {
-              invalidateTaskAttempt(task)
-            }
-          }
+      const team = await requireParticipantTeam(workspace, config, caller)
+      const { team: fresh } = await withTeamLock(
+        teamLockKey(stateRoot, team.id),
+        () => requireFreshParticipant(stateRoot, team.id, caller.id),
+      )
+      let fileName = trimmedOptional(args.file)
+      if (fileName === undefined) {
+        const taskId = trimmedOptional(args.task_id)
+        if (taskId === undefined) {
+          throw new Error('teamsx_artifact requires either file or task_id')
         }
-        await writeTeam(stateRoot, fresh)
-        return roster
-      })
-      await recordRetiredMemberIds(stateRoot, members.map((member) => member.id))
-      for (const member of members) {
-        if (member.id === '') continue
-        interruptMember(ctx, captain, member.id)
-      }
-      const quiescence = await Promise.allSettled(members.map((member) => waitForMemberIdle(ctx, member, exec.signal)))
-      for (const result of quiescence) {
-        if (result.status === 'rejected') {
-          ctx.logger.warn(`teams-x: member did not quiesce cleanly before team archive: ${String(result.reason)}`)
+        const task = requireTask(fresh, taskId)
+        if (task.artifact?.file === undefined) {
+          throw new Error(`task "${taskId}" has no spilled artifact`)
         }
+        fileName = task.artifact.file
       }
-      await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
-        const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
-        appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, captain.session), 'teamsx/team-deleted', {
-          teamId: fresh.id,
-        })
-        // Archive, not delete: tasks and mailboxes stay on disk for review.
-        await archiveTeamDir(stateRoot, fresh.id)
-      })
-      return { deleted: true, team_name: team.name }
+      const data = await readTaskArtifact(stateRoot, fresh.id, fileName, args.max_chars)
+      return { team_id: fresh.id, ...data }
     },
-  }))
-
-  return runtime
-}
-
-function renderStatus(value: Record<string, unknown>): string {
-  const tasks = value.tasks as Array<{ id: string; subject: string; status: string; assignee: string; dependencies: string[] }> | undefined
-  const members = value.members as Array<{ name: string; status: string; activity: string; role: string }> | undefined
-  const lines: string[] = []
-  lines.push(`Team: ${String(value.team_name)} (phase ${String(value.phase)}${value.halted === true ? ', HALTED' : ''})`)
-  for (const member of members ?? []) {
-    lines.push(`  member ${member.name} (${member.role || 'member'}): ${member.status}/${member.activity}`)
   }
-  for (const task of tasks ?? []) {
-    lines.push(`  ${task.id} [${task.status}] ${task.subject} → ${task.assignee || 'shared'}${task.dependencies.length > 0 ? ` (after ${task.dependencies.join(', ')})` : ''}`)
-  }
-  return lines.join('\n')
-}
-
-function parseFindings(value: unknown): ReviewFinding[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('findings must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`findings[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['id'] !== 'string' || raw['id'].trim() === '') throw new Error(`findings[${index}].id is required`)
-    if (raw['severity'] !== 'low' && raw['severity'] !== 'medium' && raw['severity'] !== 'high' && raw['severity'] !== 'blocker') {
-      throw new Error(`findings[${index}].severity is invalid`)
-    }
-    if (typeof raw['problem'] !== 'string' || raw['problem'].trim() === '') throw new Error(`findings[${index}].problem is required`)
-    if (typeof raw['requiredFix'] !== 'string' || raw['requiredFix'].trim() === '') throw new Error(`findings[${index}].requiredFix is required`)
-    return {
-      id: raw['id'].trim(),
-      severity: raw['severity'],
-      problem: raw['problem'],
-      requiredFix: raw['requiredFix'],
-      // Blank optional file must be omitted, not persisted.
-      ...typeof raw['file'] === 'string' && raw['file'].trim() !== '' ? { file: raw['file'] } : {},
-      ...typeof raw['line'] === 'number' ? { line: raw['line'] } : {},
-      ...typeof raw['resolved'] === 'boolean' ? { resolved: raw['resolved'] } : {},
-    }
-  })
-}
-
-function parseAcceptanceResults(value: unknown): AcceptanceResult[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('acceptanceResults must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`acceptanceResults[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['criterion'] !== 'string' || raw['criterion'].trim() === '') {
-      throw new Error(`acceptanceResults[${index}].criterion is required`)
-    }
-    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
-      throw new Error(`acceptanceResults[${index}].status must be "passed" or "failed"`)
-    }
-    return {
-      criterion: raw['criterion'],
-      status: raw['status'],
-      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
-    }
-  })
-}
-
-function parseCommandResults(value: unknown): CommandResult[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('commandsRun must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`commandsRun[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['command'] !== 'string' || raw['command'].trim() === '') {
-      throw new Error(`commandsRun[${index}].command is required`)
-    }
-    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
-      throw new Error(`commandsRun[${index}].status must be "passed" or "failed"`)
-    }
-    return {
-      command: raw['command'],
-      status: raw['status'],
-      ...typeof raw['exitCode'] === 'number' ? { exitCode: raw['exitCode'] } : {},
-      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
-    }
-  })
 }

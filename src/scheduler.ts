@@ -367,8 +367,8 @@ ${structuredCompletion}
 Attempt: ${ticket.attempt}
 Attempt id: ${ticket.attemptId}
 
-Call teamsx_claim_task for ${ticket.taskId}; it will return this same attempt_id. Include attempt_id=${ticket.attemptId} in every teamsx_update_task call. If it is rejected as stale, stop work because the task was reassigned. claimed cannot jump to completed. Mark in_progress first, then completed or failed. Include attempt_id on every update. Then send_message to captain and become idle.
-When finishing: use status=completed only when the task's success criteria are satisfied; use status=failed when blocking findings or validation failures mean downstream work must not proceed; include a concise output in either case. Quality kinds must submit structured fields: review/requirements need verdict=pass to complete (needs_revision/reject must fail with findings); implementation/repair/verification/integration need acceptanceResults and commandsRun, while implementation/repair also need in-scope changedPaths. After the work and verification finish, call teamsx_update_task immediately; do not wait for captain confirmation and do not continue exploring. Do not approve your own implementation. Treat the dependency results above as source material. Work only this task and only its in-scope paths in this turn.
+Call teamsx_task (action="claim", task_id="${ticket.taskId}"); it will return this same attempt_id. Include attempt_id=${ticket.attemptId} in every teamsx_task (action="progress" or "update") call. If it is rejected as stale, stop work because the task was reassigned. claimed cannot jump to completed. Mark in_progress first, then completed or failed. Include attempt_id on every update. Then call teamsx_message to captain and become idle.
+When finishing: use status=completed only when the task's success criteria are satisfied; use status=failed when blocking findings or validation failures mean downstream work must not proceed; include a concise output in either case. Quality kinds must submit structured fields: review/requirements need verdict=pass to complete (needs_revision/reject must fail with findings); implementation/repair/verification/integration need acceptanceResults and commandsRun, while implementation/repair also need in-scope changedPaths. After the work and verification finish, call teamsx_task (action="update") immediately; do not wait for captain confirmation and do not continue exploring. Do not approve your own implementation. Treat the dependency results above as source material. Work only this task and only its in-scope paths in this turn.
 
 State policy: ${stateDir}/${teamId}/ is read-only diagnostics; mutate team state only through teamsx_* tools.`
 }
@@ -377,7 +377,7 @@ function fallbackMailboxPrompt(messages: Awaited<ReturnType<typeof readUnreadMai
   return [
     'TeamsX delivered messages that were persisted while live delivery was unavailable:',
     ...messages.map((message) => `\nFrom ${message.from}:\n${message.content}`),
-    '\nHandle these messages in this turn. Task assignments still require teamsx_claim_task and the current attempt_id.',
+    '\nHandle these messages in this turn. Task assignments still require teamsx_task (action="claim") and the current attempt_id.',
   ].join('\n')
 }
 

@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const state = await import(join(root, 'lib', 'state.js'))
 const quality = await import(join(root, 'lib', 'quality.js'))
-const toolsMod = await import(join(root, 'lib', 'tools.js'))
+const toolsMod = await import(join(root, 'lib', 'tools', 'index.js'))
 const events = await import(join(root, 'lib', 'events.js'))
 const compat = await import(join(root, 'lib', 'compat.js'))
 const members = await import(join(root, 'lib', 'members.js'))
@@ -146,7 +146,35 @@ const CONFIG = {
 }
 const stateRootOf = (workspace) => join(workspace, CONFIG.stateDir)
 const SIGNAL = () => new AbortController().signal
-const toolOf = (registered, name) => registered.find((tool) => tool.name === name)
+const toolOf = (registered, name) => {
+  const direct = registered.find((tool) => tool.name === name)
+  if (direct !== undefined) return direct
+  const teamTool = registered.find((tool) => tool.name === 'teamsx_team')
+  const planTool = registered.find((tool) => tool.name === 'teamsx_plan')
+  const taskTool = registered.find((tool) => tool.name === 'teamsx_task')
+  const msgTool = registered.find((tool) => tool.name === 'teamsx_message')
+  const map = {
+    teamsx_create: (args, exec) => teamTool.execute({ action: 'create', ...args }, exec),
+    teamsx_approve: (args, exec) => teamTool.execute({ action: 'approve', ...args }, exec),
+    teamsx_resume: (args, exec) => teamTool.execute({ action: 'resume', ...args }, exec),
+    teamsx_delete: (args, exec) => teamTool.execute({ action: 'delete', ...args }, exec),
+    teamsx_add_member: (args, exec) => planTool.execute({ action: 'add_member', ...args }, exec),
+    teamsx_remove_member: (args, exec) => planTool.execute({ action: 'remove_member', ...args }, exec),
+    teamsx_create_task: (args, exec) => planTool.execute({ action: 'create_task', ...args }, exec),
+    teamsx_edit_plan: (args, exec) => planTool.execute({ action: 'edit_batch', ...args }, exec),
+    teamsx_claim_task: (args, exec) => taskTool.execute({ action: 'claim', ...args }, exec),
+    teamsx_update_task: (args, exec) => {
+      const onlyProgress = args?.progress !== undefined && args?.status === undefined && args?.output === undefined
+        && args?.objective === undefined && args?.inScope === undefined && args?.outOfScope === undefined
+        && args?.acceptance === undefined && args?.verify === undefined
+      return taskTool.execute({ action: onlyProgress ? 'progress' : 'update', ...args }, exec)
+    },
+    teamsx_reassign_task: (args, exec) => taskTool.execute({ action: 'reassign', ...args }, exec),
+    teamsx_send_message: (args, exec) => msgTool.execute(args, exec),
+  }
+  const adapter = map[name]
+  return adapter === undefined ? undefined : { name, execute: adapter }
+}
 
 // ── sandbox ──
 const sandbox = await mkdtemp(join(tmpdir(), 'teamsx-full-'))
@@ -307,7 +335,7 @@ try {
     await expectError('B6c', '伪造 attempt_id 拒绝', () => toolOf(registered, 'teamsx_update_task').execute({ task_id: t2.task_id, status: 'completed', attempt_id: 'forged', output: 'x' }, m2exec), 'stale attempt for task')
     const t3 = await toolOf(registered, 'teamsx_create_task').execute({ subject: 't3' }, cexec)
     await expectError('B7a', 'pending → completed 非法迁移', () => toolOf(registered, 'teamsx_update_task').execute({ task_id: t3.task_id, status: 'completed' }, cexec), 'cannot move from "pending" to "completed"')
-    await expectError('B7b', 'captain 不能直接更新成员任务', () => toolOf(registered, 'teamsx_update_task').execute({ task_id: t2.task_id, status: 'completed' }, cexec), 'call teamsx_reassign_task with assignee="captain"')
+    await expectError('B7b', 'captain 不能直接更新成员任务', () => toolOf(registered, 'teamsx_update_task').execute({ task_id: t2.task_id, status: 'completed' }, cexec), 'call teamsx_task(action="reassign", assignee="captain")')
     await toolOf(registered, 'teamsx_update_task').execute({ task_id: t2.task_id, status: 'completed', attempt_id: claim.attempt_id, output: 'done' }, m2exec)
     await expectError('B7c', 'completed 任务不可再更新', () => toolOf(registered, 'teamsx_update_task').execute({ task_id: t2.task_id, status: 'in_progress', attempt_id: claim.attempt_id }, m2exec), 'terminal task')
 
@@ -506,7 +534,7 @@ try {
     halted.halted = true
     halted.haltedAt = Date.now()
     await state.writeTeam(ROOT, halted)
-    await expectError('D8b', 'halted 团队禁止 wake 成员', () => toolOf(registered, 'teamsx_send_message').execute({ to: 'sender', content: 'x' }, cexec), 'is halted; call teamsx_resume')
+    await expectError('D8b', 'halted 团队禁止 wake 成员', () => toolOf(registered, 'teamsx_send_message').execute({ to: 'sender', content: 'x' }, cexec), 'is halted; call teamsx_team(action="resume")')
     halted.halted = false
     await state.writeTeam(ROOT, halted)
     agents.delete('captain-M')
@@ -615,7 +643,7 @@ try {
     check('F18e', '重复 halt 幂等(alreadyHalted)', haltIdem.alreadyHalted === true)
     const haltedTeam = await state.readTeam(ROOT, 'halt-team')
     check('F18b', 'halt 后任务 cancelled、标志位持久化', haltedTeam.halted === true && haltedTeam.tasks[0].status === 'cancelled')
-    await expectError('F18c', 'halted 团队 create_task 拒绝', () => toolOf(ctxH.registered, 'teamsx_create_task').execute({ subject: 'more' }, hexec), 'team is halted; call teamsx_resume')
+    await expectError('F18c', 'halted 团队 create_task 拒绝', () => toolOf(ctxH.registered, 'teamsx_create_task').execute({ subject: 'more' }, hexec), 'team is halted; call teamsx_team(action="resume")')
     const resumed = await toolOf(ctxH.registered, 'teamsx_resume').execute({ reason: 'continue' }, hexec)
     check('F18d', 'resume 后状态恢复', resumed.status === 'resumed')
     await toolOf(ctxH.registered, 'teamsx_delete').execute({}, hexec)
@@ -1340,7 +1368,7 @@ try {
     // 队长无接管直接改成员工作状态 → 仍被拦（守卫保留）
     await expectError('U11', '非契约的成员工作状态更新仍拒', () => toolOf(mU.registered, 'teamsx_update_task').execute(
       { task_id: 't1', status: 'completed', output: 'x' }, cexec,
-    ), 'call teamsx_reassign_task with assignee="captain"')
+    ), 'call teamsx_task(action="reassign", assignee="captain")')
     // 5 轮历史上限
     for (let i = 0; i < 7; i += 1) {
       await toolOf(mU.registered, 'teamsx_update_task').execute(

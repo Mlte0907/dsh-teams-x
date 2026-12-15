@@ -31,13 +31,13 @@ import {
   registerTeamsXTools,
   type StagedPlanMutation,
   type ToolsConfig,
-} from './tools.ts'
+} from './tools/index.ts'
 import { interruptMember } from './members.ts'
 import { WEB_SERVER_KEYS, WORKSPACE_KEYS } from './compat.ts'
 import { installKnownEventTypes } from './events.ts'
 import { join } from 'node:path'
 import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.ts'
-import { findTeamByCaptain } from './state.ts'
+import { findTeamByCaptain, hasActiveTeamForSessionSync } from './state.ts'
 import { authenticatedWebRoutes, type BrowserRequestGate, type WebRouteHost } from './web-routes.ts'
 import { formatProfilesForPrompt, type TeamProfileConfig } from './profiles.ts'
 
@@ -90,17 +90,30 @@ export const Config: z<Config> = z.object({
   profiles: z.any(),
 })
 
-/** The model-facing usage policy: when and how to drive TeamsX. */
+/** Compact trigger prompt shown before a session has an active team. */
+export function triggerSectionText(profilesText?: string): string {
+  const base = `TeamsX multi-agent orchestration is available.
+When the user asks to run work with TeamsX (e.g. "use TeamsX to do X"), call teamsx_team(action="create", name=..., description=..., approval="required") to become the team captain and stage a plan, then use teamsx_plan to add members/tasks.
+Use teamsx_team(action="create", approval="automatic") only when the user explicitly asks to skip plan approval.`
+  if (profilesText) {
+    return `${base}
+
+${profilesText}`
+  }
+  return base
+}
+
+/** The model-facing usage policy shown once a team is active for the session. */
 export function usageSectionText(toolNames: string, profilesText?: string): string {
   const base = `When the user asks to run something with TeamsX (e.g. "use TeamsX to do X"), you are the captain of a multi-agent team. Follow this protocol:
-1. Call teamsx_create with a team name, the goal as description, and approval="required". This creates a staged plan and must not spawn members or schedule work. Use approval="automatic" only when the user explicitly asks to skip review and run immediately. You can include profile=template-name in the description to use a configured team template.
-2. Call teamsx_add_member once per role the goal needs (researcher, engineer, reviewer, ...). In staging these are editable roster entries, not running subagents. By default a member snapshots your current provider/model/reasoning route; use a different route only when the goal or user requires it.
-3. Analyze the goal and create the smallest useful task DAG while staged. Every teamsx_create_task call must include a non-empty subject, including verification and review tasks. Independent work should be parallel; dependencies are only genuine prerequisites. When the complete roster and DAG are staged, ask the user to decide with the ask_user_question tool — one question, header "TeamsX 计划审批", options exactly ["批准并运行", "回聊天修改", "放弃计划"], question text summarizing the plan in one or two sentences. Map the answer: 批准并运行 → teamsx_approve (the user's selection counts as the explicit approval); 回聊天修改 → ask what to change, then teamsx_edit_plan, re-ask after revising; 放弃计划 → teamsx_delete. Never call teamsx_approve without that selection, and never call it during the planning turn.
-4. After approval, the final member configuration is spawned atomically and the scheduler starts ready work. Lead by delegation: monitor with teamsx_status, send guidance with teamsx_send_message, and let idle teammates execute ready work. Do not duplicate a teammate's work merely because its turn is slow. If the user requires every member to contribute or report, create one task per required contribution (or message each member directly); never wait for an unassigned member to produce work it was never given.
-5. If the user explicitly asks to pause a running member, its open attempt remains parked after interruption; after answering the user, send that same member guidance with teamsx_send_message so it continues the same attempt. If work must change owner, restart from scratch, or be taken over, call teamsx_reassign_task first. Use assignee=captain only for one ready task that you will personally drive to a terminal status in this same turn; this is a shadow takeover - the member keeps submit rights and its attempt stays valid, and ending your turn returns the task to them automatically (no reassign-back). Never start a second captain takeover while one is unfinished, and never end your turn with captain-owned work open.
-6. Tasks carry attempt_id capabilities. Members must use the current attempt_id for updates; stale-attempt errors mean ownership changed. Check status after progress notifications until every task is terminal and every member is idle; do not busy-poll or require reports from members with no assigned work.
-7. Quality kinds (requirements, implementation, verification, review, repair, integration) need a contract: non-empty objective and acceptance; implementation/repair also need inScope and verify. Review/requirements can complete only with verdict=pass; needs_revision/reject must fail with findings. Do not approve your own implementation.
-8. Present the team's results to the user, then teamsx_delete the team unless the user wants to keep working with it. Stopping a team aborts the Captain's current turn as well as member work; only a later explicit user turn may resume it.
+1. Call teamsx_team(action="create") with a team name, goal description, and approval="required". This creates a staged plan and must not spawn members or schedule work. Use approval="automatic" only when the user explicitly asks to skip review and run immediately. You can pass profile=template-name or include profile=template-name in description.
+2. Call teamsx_plan(action="add_member") once per role the goal needs (researcher, engineer, reviewer, ...). Set context="fork" when a member benefits from inheriting your current context, or omit/"fresh" for a clean session. By default a member snapshots your current provider/model/reasoning route.
+3. Call teamsx_plan(action="create_task") to build the smallest useful task DAG while staged. Every task needs a non-empty subject. Independent work should be parallel; dependencies are only genuine prerequisites. When staged roster & DAG are ready, ask the user to decide with ask_user_question — one question, header "TeamsX 计划审批", options exactly ["批准并运行", "回聊天修改", "放弃计划"], question text summarizing the plan in one or two sentences. Map the answer: 批准并运行 → teamsx_team(action="approve", confirmation=...); 回聊天修改 → ask what to change, then teamsx_plan(action="edit_batch"), re-ask after revising; 放弃计划 → teamsx_team(action="delete"). Never call approve without that selection, and never call it during the planning turn.
+4. After approval, members spawn atomically and the scheduler starts ready work. Lead by delegation: monitor with teamsx_status, read spilled outputs with teamsx_artifact, send guidance with teamsx_message, and let idle teammates execute ready work. Never wait for an unassigned member to produce work it was never given.
+5. If the user asks to pause a running member, its open attempt stays parked; resume it with teamsx_message so it continues the same attempt_id. To change owner or take over, call teamsx_task(action="reassign"). Use assignee="captain" only for one ready task that you will finish in this same turn (shadow takeover returns the task automatically at turn end).
+6. Tasks carry attempt_id capabilities. Members use teamsx_task(action="claim"|"progress"|"update") with attempt_id. Check teamsx_status after notifications until every task is terminal and every member is idle.
+7. Quality kinds (requirements, implementation, verification, review, repair, integration) require a contract: non-empty objective and acceptance; implementation/repair also require inScope and verify. Review/requirements complete only with verdict=pass; needs_revision/reject must fail with findings. Do not approve your own implementation.
+8. Present the team's results to the user, then call teamsx_team(action="delete") unless the user wants to keep working with it. Halting aborts the Captain's turn as well as member work; only a later explicit user turn may resume via teamsx_team(action="resume").
 
 Tools: ${toolNames}`
   if (profilesText) {
@@ -125,24 +138,26 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const toolNames = [
-    'teamsx_create',
-    'teamsx_approve',
-    'teamsx_edit_plan',
-    'teamsx_add_member',
-    'teamsx_remove_member',
-    'teamsx_create_task',
-    'teamsx_reassign_task',
-    'teamsx_claim_task',
-    'teamsx_update_task',
-    'teamsx_send_message',
+    'teamsx_team',
+    'teamsx_plan',
+    'teamsx_task',
+    'teamsx_message',
     'teamsx_status',
-    'teamsx_resume',
-    'teamsx_delete',
+    'teamsx_artifact',
   ].join(', ')
   ctx.systemPrompt.section({
     name: 'teams-x:usage',
     order: config.promptSectionOrder ?? 118,
-    text: () => usageSectionText(toolNames, formatProfilesForPrompt(config.profiles)),
+    text: (assembleCtx) => {
+      const profilesText = formatProfilesForPrompt(config.profiles)
+      const session = assembleCtx?.agent?.session ?? assembleCtx?.session
+      const sessionId = assembleCtx?.agent?.id ?? session?.id ?? ''
+      const workspace = session?.header?.cwd
+      if (sessionId !== '' && workspace !== undefined && hasActiveTeamForSessionSync(join(workspace, resolved.stateDir), sessionId)) {
+        return usageSectionText(toolNames, profilesText)
+      }
+      return triggerSectionText(profilesText)
+    },
   })
 
   const teamsXRuntime = registerTeamsXTools(ctx, resolved)
@@ -230,7 +245,7 @@ export function apply(ctx: Context, config: Config): void {
           return
         }
         try {
-          const result = await haltTeamWork({ ctx, stateRoot, teamId, captain })
+          const result = await haltTeamWork({ ctx, stateRoot, teamId, captain, via: 'web' })
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify(result))
         } catch (error: unknown) {
@@ -375,13 +390,13 @@ export function apply(ctx: Context, config: Config): void {
               res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'invalid mutations' }))
               return
             }
-            const updated = await teamsXRuntime.updateStagedPlanBatch(captain, teamId, mutations)
+            const updated = await teamsXRuntime.updateStagedPlanBatch(captain, teamId, mutations, undefined, { via: 'web' })
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
             res.end(JSON.stringify({ ok: true, phase: 'staged', review: 'awaiting_review', teamId: updated.id, members: updated.members.length, tasks: updated.tasks.length }))
             return
           }
           if (action === 'approve') {
-            const approved = await teamsXRuntime.approveStagedTeam(captain, teamId)
+            const approved = await teamsXRuntime.approveStagedTeam(captain, teamId, undefined, { via: 'web' })
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
             res.end(JSON.stringify({ ok: true, phase: 'running', ...approved }))
             return

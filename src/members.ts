@@ -38,15 +38,8 @@ import type { TeamMember, TeamState, TeamTask } from './types.ts'
 
 /** Captain-only TeamsX tools hidden from newly spawned members. */
 const MEMBER_DENIED_TOOLS = [
-  'teamsx_create',
-  'teamsx_add_member',
-  'teamsx_remove_member',
-  'teamsx_reassign_task',
-  'teamsx_create_task',
-  'teamsx_resume',
-  'teamsx_delete',
-  'teamsx_approve',
-  'teamsx_edit_plan',
+  'teamsx_team',
+  'teamsx_plan',
 ] as const
 
 /** Label prefix distinguishing TeamsX continuable children from other subagents. */
@@ -621,19 +614,19 @@ ${injectedPrompt}
 When you receive a task, treat the assignment prompt's dependency results as source material. Do not ignore them.
 
 Working rules:
-1. When you receive a task assignment, call teamsx_claim_task with the task id. Keep the returned attempt_id: include it in every teamsx_update_task call for that execution attempt. Then mark the task in_progress.
+1. When you receive a task assignment, call teamsx_task with action="claim" and the task_id. Keep the returned attempt_id: include it in every teamsx_task (action="progress" or "update") call for that execution attempt. Then mark the task in_progress.
 2. Work thoroughly with your available tools; do not cut corners.
 3. When finishing a task:
    - use status=completed only when the task's success criteria are satisfied;
    - use status=failed when blocking findings or validation failures mean downstream work must not proceed;
-   - include a concise output in either case;
+   - include a concise output in either case (oversized outputs spill to artifacts/; read via teamsx_artifact);
    - a stale-attempt rejection means the captain reassigned or took over the task; stop touching that task and wait for new work.
    claimed cannot jump to completed. Mark in_progress first, then completed or failed.
-   Include attempt_id on every update. Then send_message to captain and become idle.
+   Include attempt_id on every update. Then call teamsx_message to captain and become idle.
    If the captain shadow-takes over your task, your attempt_id stays valid -
    keep reporting with it unless the captain says otherwise.
-4. Send a short report to the captain with teamsx_send_message (to=captain) when you complete a task or hit a blocker.
-5. To ask a teammate something, use teamsx_send_message with to=<teammate name>; the message lands in their mailbox and wakes them directly.
+4. Send a short report to the captain with teamsx_message (to=captain) when you complete a task or hit a blocker.
+5. To ask a teammate something, use teamsx_message with to=<teammate name>; the message lands in their mailbox and wakes them directly.
 6. After your turn becomes idle, the shared task scheduler may assign your next ready task automatically. Never claim a second task while you still own unfinished work.
 7. If you already own an open attempt (claimed or in_progress) and receive mail, treat it as guidance for that same attempt_id unless the mail explicitly tells you to stop or fail. Do not claim a new task in that turn.
 8. Do not start a teammate's assigned task. Do not privately tell the next-stage member to start; the scheduler assigns unlocked work after you become idle.
@@ -718,20 +711,23 @@ export async function spawnMember(
   stateDir: string,
   signal: AbortSignal,
 ): Promise<void> {
+  const providerName = member.context === 'fork' ? 'fork' : config.provider
   // Fail loud at the first use: provider registration is a sibling plugin's
   // effect and may settle after this plugin mounts.
-  const provider = ctx.subagents.getProvider(config.provider)
+  const provider = ctx.subagents.getProvider(providerName)
   if (provider === undefined) {
     throw new Error(
-      `teams-x: no subagent provider "${config.provider}" is registered — `
-      + 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition',
+      `teams-x: no subagent provider "${providerName}" is registered — `
+      + (providerName === 'fork'
+        ? 'check that the subagent-fork provider is mounted in the composition'
+        : 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition'),
     )
   }
   // dsh 0.3.0-rc.2 replaced the `prepareContinuable()` method with the
   // `continuable: true` capability flag; method presence is no longer the
   // capability signal.
   if (provider.continuable !== true) {
-    throw new Error(`teams-x: provider "${config.provider}" does not support continuable members`)
+    throw new Error(`teams-x: provider "${providerName}" does not support continuable members`)
   }
   const label = `${MEMBER_LABEL_PREFIX}${team.id}:${member.name}`
   // The start-time `persona` and `toolFilter` options were removed in
@@ -739,7 +735,7 @@ export async function spawnMember(
   // creation window by `applyMemberComposition` (see handleSessionCreated).
   const start = await selections.withPending(captain.id, label, llmSelection, () => (
     ctx.subagents.startActivation({
-      provider: config.provider,
+      provider: providerName,
       label,
       prompt: [{ type: 'text', text: memberWelcome(team, member.name) }],
       parent: captain,

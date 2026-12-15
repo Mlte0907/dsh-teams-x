@@ -21,6 +21,7 @@ export interface TeamModelFallbackConfig {
 export interface TeamProfileMemberConfig {
     readonly name: string;
     readonly role?: string;
+    readonly context?: 'fresh' | 'fork';
     readonly provider?: string;
     readonly model?: string;
     readonly reasoning_effort?: string;
@@ -50,6 +51,7 @@ export interface TeamProfileConfig {
 export interface NormalizedProfileMember {
     readonly name: string;
     readonly role?: string;
+    readonly context?: 'fresh' | 'fork';
     readonly provider?: string;
     readonly model?: string;
     readonly reasoningEffort?: string;

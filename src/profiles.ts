@@ -15,7 +15,7 @@ export const MAX_PROFILE_TASKS = 32
 /** Protocol excerpt length in the usage / prompt listing. */
 export const PROFILE_PROTOCOL_PROMPT_LIMIT = 240
 
-const MEMBER_KEYS = ['name', 'role', 'provider', 'model', 'reasoning_effort', 'executionPrompt', 'fallback'] as const
+const MEMBER_KEYS = ['name', 'role', 'context', 'provider', 'model', 'reasoning_effort', 'executionPrompt', 'fallback'] as const
 const TASK_KEYS = ['id', 'subject', 'description', 'assignee', 'dependencies'] as const
 const PROFILE_FLAG_DASH = '--profile'
 const PROFILE_FLAG_PLAIN = 'profile='
@@ -29,6 +29,7 @@ export interface TeamModelFallbackConfig {
 export interface TeamProfileMemberConfig {
   readonly name: string
   readonly role?: string
+  readonly context?: 'fresh' | 'fork'
   readonly provider?: string
   readonly model?: string
   readonly reasoning_effort?: string
@@ -61,6 +62,7 @@ export interface TeamProfileConfig {
 export interface NormalizedProfileMember {
   readonly name: string
   readonly role?: string
+  readonly context?: 'fresh' | 'fork'
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: string
@@ -205,7 +207,7 @@ export function formatProfilesForPrompt(
   const listed = listConfiguredProfiles(profiles)
   if (listed.length === 0) return ''
   const lines = [
-    'Configured team profiles (pass profile= to teamsx_create):',
+    'Configured team profiles (pass profile= to teamsx_team):',
     ...listed.map((entry) => {
       const memberCount = entry.config.members?.length ?? 0
       const taskCount = entry.config.tasks?.length ?? 0
@@ -284,9 +286,17 @@ export function resolveTeamProfile(
     if (name.toLowerCase() === 'captain') throw new Error(`profile "${profileName}" member name "captain" is reserved`)
     if (seenMemberNames.has(name.toLowerCase())) throw new Error(`profile "${profileName}" duplicate member name "${name}"`)
     seenMemberNames.add(name.toLowerCase())
+    let context: 'fresh' | 'fork' | undefined
+    if (raw['context'] !== undefined) {
+      if (typeof raw['context'] !== 'string' || (raw['context'].trim() !== 'fresh' && raw['context'].trim() !== 'fork')) {
+        throw new Error(`profile "${profileName}" member "${name}" has invalid context (expected "fresh" or "fork")`)
+      }
+      context = raw['context'].trim() as 'fresh' | 'fork'
+    }
     const member: NormalizedProfileMember = {
       name,
       ...(nonemptyString(raw['role']) ? { role: raw['role'].trim() } : {}),
+      ...(context !== undefined ? { context } : {}),
       ...(nonemptyString(raw['provider']) ? { provider: raw['provider'].trim() } : {}),
       ...(nonemptyString(raw['model']) ? { model: raw['model'].trim() } : {}),
       ...(nonemptyString(raw['reasoning_effort']) ? { reasoningEffort: raw['reasoning_effort'].trim() } : {}),
