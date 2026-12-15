@@ -80,9 +80,15 @@ import {
   type TaskKind,
   type TaskStatus,
   type TeamMember,
+  type TeamMemoryHint,
   type TeamState,
   type TeamTask,
 } from '../types.ts'
+import {
+  TeamsXMemoryBridge,
+  type MemoryBridgeConfig,
+  type PromotedMemoryRef,
+} from '../memory-bridge.ts'
 import {
   parseProfileInvocation,
   resolveTeamProfile,
@@ -101,6 +107,7 @@ export interface ToolsConfig {
   maxMembers: number
   profiles?: Record<string, TeamProfileConfig>
   repairLoop?: RepairLoopConfig
+  memoryBridge?: MemoryBridgeConfig
 }
 
 export type { StagedPlanMutation } from '../snapshot-types.ts'
@@ -605,11 +612,11 @@ export interface TeamsXOperations {
   readonly ctx: Context
   readonly config: ToolsConfig
   readonly runtime: TeamsXRuntime
-  createTeam(captain: Agent, args: CreateTeamArgs): Promise<{ team_id: string; team_name: string; state_dir: string; phase: string }>
+  createTeam(captain: Agent, args: CreateTeamArgs): Promise<{ team_id: string; team_name: string; state_dir: string; phase: string; recalled_memories?: TeamMemoryHint[] }>
   approveTeam(captain: Agent, confirmation: string, signal?: AbortSignal): Promise<{ status: string; team_id: string; members: number; tasks: number }>
   haltTeam(captain: Agent, signal?: AbortSignal): Promise<{ status: string; team_id: string; team_name: string; cancelled_tasks: number; already_halted: boolean }>
   resumeTeam(captain: Agent, reason: string): Promise<{ status: string; team_id: string; reason: string }>
-  deleteTeam(captain: Agent, signal?: AbortSignal): Promise<{ deleted: boolean; team_name: string }>
+  deleteTeam(captain: Agent, signal?: AbortSignal): Promise<{ deleted: boolean; team_name: string; promoted_memories?: PromotedMemoryRef[] }>
   addMember(captain: Agent, args: AddMemberArgs, signal?: AbortSignal): Promise<{ member_name: string; member_id: string; provider: string; model: string; reasoning_effort?: string; context?: MemberContextMode; status: string; phase: string }>
   removeMember(captain: Agent, memberName: string, signal?: AbortSignal): Promise<{ member_name: string; status: string; requeued_tasks: string[] }>
   createTask(captain: Agent, args: CreateTaskArgs): Promise<{ task_id: string; subject: string; status: string; assignee?: string }>
@@ -629,9 +636,14 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
     executionPrompt: config.executionPrompt,
     repairLoop: config.repairLoop,
   })
-  const memberSelections = installMemberSelectionRuntime(ctx, config.stateDir, config.executionPrompt, (workspace, teamId, memberName) => (
-    scheduler.kickMember(workspace, teamId, memberName)
-  ))
+  const memoryBridge = new TeamsXMemoryBridge(config.memoryBridge, ctx.logger)
+  const memberSelections = installMemberSelectionRuntime(
+    ctx,
+    config.stateDir,
+    config.executionPrompt,
+    (workspace, teamId, memberName) => scheduler.kickMember(workspace, teamId, memberName),
+    { denyMemberWrite: config.memoryBridge?.denyMemberWrite ?? true },
+  )
 
   const memberRuntime = (): MemberRuntimeConfig => ({
     provider: config.memberProvider,
@@ -978,6 +990,26 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           return state
         })
       })
+      const recalledHints = await memoryBridge.recallForTeam({
+        query: [created.name, created.description].filter(Boolean).join(' '),
+        cwd: workspace,
+        sessionId: captain.id,
+        limit: 5,
+      })
+      if (recalledHints.length > 0) {
+        await withTeamLock(teamLockKey(stateRoot, created.id), async () => {
+          const fresh = await readTeam(stateRoot, created.id)
+          if (fresh === undefined) return
+          fresh.memoryHints = recalledHints
+          await writeTeam(stateRoot, fresh)
+          await appendTeamOperation(stateRoot, fresh.id, {
+            actor: 'memory-bridge',
+            action: 'memory-recalled',
+            via: 'bridge',
+            detail: `recalled ${recalledHints.length} item(s) from MemoryX`,
+          })
+        })
+      }
       if (staged === false) {
         try {
           await scheduler.kickTeam(workspace, created.id, captain)
@@ -997,6 +1029,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
         team_name: created.name,
         state_dir: join(stateRoot, created.id),
         phase: created.phase ?? 'running',
+        ...(recalledHints.length > 0 ? { recalled_memories: recalledHints } : {}),
       }
     },
 
@@ -1080,8 +1113,20 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           ctx.logger.warn(`teams-x: member did not quiesce cleanly before team archive: ${String(result.reason)}`)
         }
       }
+      const preArchiveSnapshot = await readTeam(stateRoot, team.id)
+      const promotedMemories = preArchiveSnapshot !== undefined
+        ? await memoryBridge.promoteTeamMemories(preArchiveSnapshot, workspace)
+        : []
       await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
+        if (promotedMemories.length > 0) {
+          await appendTeamOperation(stateRoot, fresh.id, {
+            actor: 'memory-bridge',
+            action: 'memory-promoted',
+            via: 'bridge',
+            detail: `promoted ${promotedMemories.length} card(s) to MemoryX`,
+          })
+        }
         await appendTeamOperation(stateRoot, fresh.id, {
           actor: 'captain',
           action: 'team-deleted',
@@ -1092,7 +1137,11 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
         })
         await archiveTeamDir(stateRoot, fresh.id)
       })
-      return { deleted: true, team_name: team.name }
+      return {
+        deleted: true,
+        team_name: team.name,
+        ...(promotedMemories.length > 0 ? { promoted_memories: promotedMemories } : {}),
+      }
     },
 
     async addMember(captain, args, signal) {

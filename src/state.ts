@@ -32,6 +32,7 @@ import {
   type TaskStatus,
   type TeamApprovalMeta,
   type TeamMember,
+  type TeamMemoryHint,
   type TeamMessage,
   type TeamOperationEntry,
   type TeamState,
@@ -546,6 +547,15 @@ function isApprovalMeta(value: unknown): value is TeamApprovalMeta {
     && Array.isArray(snap['tasks']) && snap['tasks'].every((t) => typeof t === 'string')
 }
 
+function isTeamMemoryHint(value: unknown): value is TeamMemoryHint {
+  if (!isRecord(value)) return false
+  return typeof value['id'] === 'string' && value['id'] !== ''
+    && typeof value['hall'] === 'string' && value['hall'] !== ''
+    && typeof value['title'] === 'string'
+    && typeof value['summary'] === 'string'
+    && isOptionalString(value['prevention'])
+}
+
 function isTeamState(value: unknown, expectedId: string): value is TeamState {
   if (!isRecord(value)) return false
   const shape = value['id'] === expectedId
@@ -567,6 +577,7 @@ function isTeamState(value: unknown, expectedId: string): value is TeamState {
       || value['planReviewState'] === 'awaiting_feedback')
     && (value['approvedAt'] === undefined || isFiniteNumber(value['approvedAt']))
     && (value['approval'] === undefined || isApprovalMeta(value['approval']))
+    && (value['memoryHints'] === undefined || (Array.isArray(value['memoryHints']) && value['memoryHints'].every(isTeamMemoryHint)))
     && (value['halted'] === undefined || typeof value['halted'] === 'boolean')
     && (value['haltedAt'] === undefined || isFiniteNumber(value['haltedAt']))
   if (!shape) return false
@@ -670,6 +681,9 @@ export function describeTeamStateError(value: unknown, expectedId: string): stri
   }
   if (value['approvedAt'] !== undefined && !isFiniteNumber(value['approvedAt'])) return 'approvedAt must be a finite number'
   if (value['approval'] !== undefined && !isApprovalMeta(value['approval'])) return 'approval must be a valid approval metadata object'
+  if (value['memoryHints'] !== undefined && (!Array.isArray(value['memoryHints']) || !value['memoryHints'].every(isTeamMemoryHint))) {
+    return 'memoryHints must be an array of valid memory hints'
+  }
   if (value['halted'] !== undefined && typeof value['halted'] !== 'boolean') return 'halted must be a boolean'
   if (value['haltedAt'] !== undefined && !isFiniteNumber(value['haltedAt'])) return 'haltedAt must be a finite number'
   const staged = value['phase'] === 'staged'

@@ -40,6 +40,7 @@ import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.t
 import { findTeamByCaptain, hasActiveTeamForSessionSync } from './state.ts'
 import { authenticatedWebRoutes, type BrowserRequestGate, type WebRouteHost } from './web-routes.ts'
 import { formatProfilesForPrompt, type TeamProfileConfig } from './profiles.ts'
+import type { MemoryBridgeConfig } from './memory-bridge.ts'
 
 export const name = 'teams-x'
 // 'sessions' + 'sessionProjections' power the best-effort token-usage read
@@ -71,6 +72,8 @@ export interface Config {
   promptSectionOrder?: number
   /** Named team profile templates. */
   profiles?: Record<string, TeamProfileConfig>
+  /** Optional TeamsX ↔ MemoryX HTTP bridge settings. */
+  memoryBridge?: MemoryBridgeConfig
 }
 
 const fallbackRouteConfig = z.union([
@@ -88,6 +91,7 @@ export const Config: z<Config> = z.object({
   maxMembers: z.natural().min(1).default(8),
   promptSectionOrder: z.natural().default(118),
   profiles: z.any(),
+  memoryBridge: z.any(),
 })
 
 /** Compact trigger prompt shown before a session has an active team. */
@@ -113,7 +117,7 @@ export function usageSectionText(toolNames: string, profilesText?: string): stri
 5. If the user asks to pause a running member, its open attempt stays parked; resume it with teamsx_message so it continues the same attempt_id. To change owner or take over, call teamsx_task(action="reassign"). Use assignee="captain" only for one ready task that you will finish in this same turn (shadow takeover returns the task automatically at turn end).
 6. Tasks carry attempt_id capabilities. Members use teamsx_task(action="claim"|"progress"|"update") with attempt_id. Check teamsx_status after notifications until every task is terminal and every member is idle.
 7. Quality kinds (requirements, implementation, verification, review, repair, integration) require a contract: non-empty objective and acceptance; implementation/repair also require inScope and verify. Review/requirements complete only with verdict=pass; needs_revision/reject must fail with findings. Do not approve your own implementation.
-8. Present the team's results to the user, then call teamsx_team(action="delete") unless the user wants to keep working with it. Halting aborts the Captain's turn as well as member work; only a later explicit user turn may resume via teamsx_team(action="resume").
+8. Present the team's results to the user, then call teamsx_team(action="delete") unless the user wants to keep working with it. Halting aborts the Captain's turn as well as member work; only a later explicit user turn may resume via teamsx_team(action="resume"). When MemoryX is available, relevant project hints are recalled on team creation and curated conclusions/pitfalls are promoted automatically when archiving via teamsx_team(action="delete").
 
 Tools: ${toolNames}`
   if (profilesText) {
@@ -135,6 +139,7 @@ export function apply(ctx: Context, config: Config): void {
     memberMaxDepth: config.memberMaxDepth ?? 1,
     maxMembers: config.maxMembers ?? 8,
     profiles: config.profiles,
+    memoryBridge: config.memoryBridge,
   }
 
   const toolNames = [

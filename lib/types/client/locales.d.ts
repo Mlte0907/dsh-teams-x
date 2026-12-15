@@ -140,6 +140,8 @@ export declare const zh: {
     'op.team-halted': string;
     'op.team-resumed': string;
     'op.team-deleted': string;
+    'op.memory-recalled': string;
+    'op.memory-promoted': string;
     'op.task-dispatched': string;
     'op.task-claimed': string;
     'op.task-progress': string;

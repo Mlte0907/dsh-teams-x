@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// Isolate M2 tests from any locally running MemoryX daemon.
+process.env.DSH_TEAMSX_MEMORY_BRIDGE = '0'
+
 const root = fileURLToPath(new URL('..', import.meta.url))
 const indexMod = await import(join(root, 'lib', 'index.js'))
 const toolsMod = await import(join(root, 'lib', 'tools', 'index.js'))

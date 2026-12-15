@@ -213,12 +213,21 @@ export interface TeamApprovalMeta {
   }
 }
 
+/** Compact project memory hint recalled from MemoryX when creating a team. */
+export interface TeamMemoryHint {
+  readonly id: string
+  readonly hall: string
+  readonly title: string
+  readonly summary: string
+  readonly prevention?: string
+}
+
 /** One structured operation record in `<teamId>/operations.jsonl`. */
 export interface TeamOperationEntry {
   readonly ts: number
   readonly actor: string
   readonly action: string
-  readonly via?: 'tool' | 'web' | 'scheduler'
+  readonly via?: 'tool' | 'web' | 'scheduler' | 'bridge'
   readonly taskId?: string
   readonly memberName?: string
   readonly from?: string
@@ -253,6 +262,8 @@ export interface TeamState {
   approvedAt?: number
   /** Full approval provenance & plan snapshot recorded at approval time. */
   approval?: TeamApprovalMeta
+  /** Relevant MemoryX project hints recalled at team creation (optional). */
+  memoryHints?: TeamMemoryHint[]
   /** Human halt from the captain chat; unfinished work is cancelled until resume. */
   halted?: boolean
   haltedAt?: number

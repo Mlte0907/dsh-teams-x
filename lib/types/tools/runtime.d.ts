@@ -8,7 +8,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type RepairLoopConfig } from '../scheduler.ts';
 import type { StagedPlanMutation } from '../snapshot-types.ts';
-import { type AcceptanceResult, type CommandResult, type MemberContextMode, type ReviewFinding, type ReviewVerdict, type TaskKind, type TaskStatus, type TeamMember, type TeamState, type TeamTask } from '../types.ts';
+import { type AcceptanceResult, type CommandResult, type MemberContextMode, type ReviewFinding, type ReviewVerdict, type TaskKind, type TaskStatus, type TeamMember, type TeamMemoryHint, type TeamState, type TeamTask } from '../types.ts';
+import { type MemoryBridgeConfig, type PromotedMemoryRef } from '../memory-bridge.ts';
 import { type TeamProfileConfig } from '../profiles.ts';
 /** Resolved plugin config consumed by the tools. */
 export interface ToolsConfig {
@@ -24,6 +25,7 @@ export interface ToolsConfig {
     maxMembers: number;
     profiles?: Record<string, TeamProfileConfig>;
     repairLoop?: RepairLoopConfig;
+    memoryBridge?: MemoryBridgeConfig;
 }
 export type { StagedPlanMutation } from '../snapshot-types.ts';
 /** Hard cap on one browser edit batch. */
@@ -151,6 +153,7 @@ export interface TeamsXOperations {
         team_name: string;
         state_dir: string;
         phase: string;
+        recalled_memories?: TeamMemoryHint[];
     }>;
     approveTeam(captain: Agent, confirmation: string, signal?: AbortSignal): Promise<{
         status: string;
@@ -173,6 +176,7 @@ export interface TeamsXOperations {
     deleteTeam(captain: Agent, signal?: AbortSignal): Promise<{
         deleted: boolean;
         team_name: string;
+        promoted_memories?: PromotedMemoryRef[];
     }>;
     addMember(captain: Agent, args: AddMemberArgs, signal?: AbortSignal): Promise<{
         member_name: string;

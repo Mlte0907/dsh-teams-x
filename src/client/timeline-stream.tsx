@@ -46,6 +46,8 @@ const OP_VERB_KEYS: Readonly<Record<string, TeamsXLocaleKey>> = {
   'team-halted': 'op.team-halted',
   'team-resumed': 'op.team-resumed',
   'team-deleted': 'op.team-deleted',
+  'memory-recalled': 'op.memory-recalled',
+  'memory-promoted': 'op.memory-promoted',
   'task-dispatched': 'op.task-dispatched',
   'task-claimed': 'op.task-claimed',
   'task-progress': 'op.task-progress',

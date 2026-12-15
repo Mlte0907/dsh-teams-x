@@ -17,6 +17,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type TeamProfileConfig } from './profiles.ts';
+import type { MemoryBridgeConfig } from './memory-bridge.ts';
 export declare const name = "teams-x";
 export declare const inject: string[];
 /** Plugin configuration. */
@@ -45,6 +46,8 @@ export interface Config {
     promptSectionOrder?: number;
     /** Named team profile templates. */
     profiles?: Record<string, TeamProfileConfig>;
+    /** Optional TeamsX ↔ MemoryX HTTP bridge settings. */
+    memoryBridge?: MemoryBridgeConfig;
 }
 export declare const Config: z<Config>;
 /** Compact trigger prompt shown before a session has an active team. */

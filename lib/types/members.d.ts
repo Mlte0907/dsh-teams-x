@@ -14,6 +14,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamMember, TeamState } from './types.ts';
+/** Full tool deny-list for worker subagents (optionally includes `memory_write`). */
+export declare function memberDeniedTools(denyMemberWrite?: boolean): readonly string[];
 /** Label prefix distinguishing TeamsX continuable children from other subagents. */
 export declare const MEMBER_LABEL_PREFIX = "teamsx:";
 /** Persona protocol excerpt cap. */
@@ -102,7 +104,9 @@ export declare function resolveMemberLlmSelection(ctx: Context, captain: Agent, 
  * cold resume restores the same selection from the owning team's durable
  * record. Members without a complete saved route still get failure reporting.
  */
-export declare function installMemberSelectionRuntime(ctx: Context, stateDir: string, executionPrompt: string | undefined, onFailureSettled?: (workspace: string, teamId: string, memberName: string) => Promise<void>): MemberSelectionRuntime;
+export declare function installMemberSelectionRuntime(ctx: Context, stateDir: string, executionPrompt: string | undefined, onFailureSettled?: (workspace: string, teamId: string, memberName: string) => Promise<void>, options?: {
+    denyMemberWrite?: boolean;
+}): MemberSelectionRuntime;
 /**
  * The member's system prompt (persona), shadowing the deployment persona for
  * that child. Self-contained: it replaces the whole persona section.

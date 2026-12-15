@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// Never hit or pollute a developer's real ~/.memoryx daemon during functional tests.
+process.env.DSH_TEAMSX_MEMORY_BRIDGE = '0'
+
 const root = fileURLToPath(new URL('..', import.meta.url))
 const state = await import(join(root, 'lib', 'state.js'))
 const quality = await import(join(root, 'lib', 'quality.js'))
