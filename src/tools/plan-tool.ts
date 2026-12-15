@@ -11,7 +11,7 @@ import { requireCaptain, type EditBatchOperationArg, type TeamsXOperations } fro
 export function registerPlanTool(ops: TeamsXOperations): void {
   ops.ctx.tools.register(defineTool({
     name: 'teamsx_plan',
-    description: 'Build or edit the team roster and task DAG (captain only): add_member (supports context="fresh" or "fork"), remove_member, create_task (supports quality contracts), or edit_batch on a staged plan.',
+    description: 'Build or edit the team roster and task DAG (captain only): add_member (supports context="fresh" or "fork"), remove_member, and create_task (supports quality contracts) work in both staged and running phases; only edit_batch is restricted to a staged plan.',
     parameters: {
       action: {
         type: 'string',

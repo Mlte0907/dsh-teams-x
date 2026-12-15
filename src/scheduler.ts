@@ -37,8 +37,8 @@ import {
   writeTeam,
 } from './state.ts'
 import { steerCaptainReport } from './members.ts'
-import { normalizeWorkspacePath } from './quality.ts'
-import { TERMINAL_TASK_STATUSES, type TeamMember, type TeamState, type TeamTask } from './types.ts'
+import { classifyChangedPath, normalizeWorkspacePath, pathMatchesScope } from './quality.ts'
+import { TERMINAL_TASK_STATUSES, type ReviewFinding, type TeamMember, type TeamState, type TeamTask } from './types.ts'
 
 /** Per-dependency output cap in the assignment prompt. */
 export const DEPENDENCY_OUTPUT_MAX_CHARS = 2_000
@@ -58,6 +58,8 @@ export interface RepairLoopConfig {
   readonly maxRounds?: number
   /** Whether to auto-derive repair tasks after a failed review (default true). */
   readonly autoDerive?: boolean
+  /** Whether to auto-derive a dependent re-review task when a derived repair completes (default false). */
+  readonly autoReReview?: boolean
 }
 
 /** Default max rounds for repair loop. */
@@ -70,11 +72,47 @@ export function verdictRequiresRepair(verdict?: string): boolean {
   return verdict === 'needs_revision' || verdict === 'reject'
 }
 
+function countPriorRepairRounds(task: TeamTask, allTasks?: readonly TeamTask[]): number {
+  if (allTasks === undefined || allTasks.length === 0) return 0
+  const byId = new Map(allTasks.map((item) => [item.id, item]))
+  const visited = new Set<string>([task.id])
+  const queue: string[] = [
+    ...(task.repairOf !== undefined ? [task.repairOf] : []),
+    ...task.dependencies,
+  ]
+  let repairs = 0
+  while (queue.length > 0) {
+    const id = queue.shift()
+    if (id === undefined || visited.has(id)) continue
+    visited.add(id)
+    const ancestor = byId.get(id)
+    if (ancestor === undefined) continue
+    if (ancestor.kind === 'repair') repairs += 1
+    if (ancestor.repairOf !== undefined) queue.push(ancestor.repairOf)
+    for (const dep of ancestor.dependencies) queue.push(dep)
+  }
+  return repairs
+}
+
+function completedRepairRounds(task: TeamTask, allTasks?: readonly TeamTask[]): number {
+  const priorRepairs = countPriorRepairRounds(task, allTasks)
+  const explicitCompleted = task.round === undefined
+    ? 0
+    : (task.kind === 'repair' ? Math.max(0, task.round) : Math.max(0, task.round - 1))
+  return Math.max(priorRepairs, explicitCompleted)
+}
+
 /**
  * Check if a task has reached the repair round limit.
+ * Uses 1-based review/repair round semantics: a round-1 review has 0 prior
+ * completed repairs, so `maxRounds = 3` allows up to 3 repair rounds.
  */
-export function hasReachedRoundLimit(task: TeamTask, maxRounds: number): boolean {
-  return (task.round ?? 0) >= maxRounds
+export function hasReachedRoundLimit(
+  task: TeamTask,
+  maxRounds: number,
+  allTasks?: readonly TeamTask[],
+): boolean {
+  return completedRepairRounds(task, allTasks) >= maxRounds
 }
 
 function isRepairDerivedFrom(task: TeamTask, sourceTaskId: string): boolean {
@@ -101,10 +139,37 @@ function resolveRepairAssignee(failedTask: TeamTask, allTasks: readonly TeamTask
   return assignee
 }
 
+function collectRepairOutOfScope(
+  failedTask: TeamTask,
+  upstreamTasks: readonly TeamTask[],
+): string[] {
+  const merged: string[] = []
+  const seen = new Set<string>()
+  for (const source of [failedTask, ...upstreamTasks]) {
+    for (const raw of source.outOfScope ?? []) {
+      const trimmed = raw.trim().replaceAll('\\', '/')
+      if (trimmed === '' || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      merged.push(trimmed)
+    }
+  }
+  return merged
+}
+
+function isPathBlockedByOutOfScope(candidate: string, outOfScope: readonly string[]): boolean {
+  if (candidate === './' || candidate === '.') return false
+  const normalized = normalizeWorkspacePath(candidate)
+  if (normalized === undefined || normalized === '') return false
+  const probe = candidate.endsWith('/') ? `${normalized}/__scope_probe__` : normalized
+  if (classifyChangedPath(probe, [candidate], outOfScope) !== 'in_scope') return true
+  return outOfScope.some((pattern) => pathMatchesScope(normalized, pattern))
+}
+
 function buildRepairInScope(
   failedTask: TeamTask,
-  findings: readonly { readonly file?: string }[],
+  actionableFindings: readonly { readonly file?: string }[],
   upstreamTasks: readonly TeamTask[],
+  outOfScope: readonly string[],
 ): string[] {
   const scopes: string[] = []
   const seen = new Set<string>()
@@ -112,21 +177,12 @@ function buildRepairInScope(
     if (raw === undefined || raw.trim() === '') return
     const trimmed = raw.trim().replaceAll('\\', '/')
     const normalized = normalizeWorkspacePath(trimmed)
-    if (normalized !== undefined) {
+    if (normalized !== undefined && normalized !== '') {
       const value = trimmed.endsWith('/') ? `${normalized}/` : normalized
+      if (isPathBlockedByOutOfScope(value, outOfScope)) return
       if (!seen.has(value)) {
         seen.add(value)
         scopes.push(value)
-      }
-      if (!trimmed.endsWith('/')) {
-        const slash = normalized.lastIndexOf('/')
-        if (slash > 0) {
-          const dirScope = `${normalized.slice(0, slash)}/`
-          if (!seen.has(dirScope)) {
-            seen.add(dirScope)
-            scopes.push(dirScope)
-          }
-        }
       }
     } else if (trimmed === './' || trimmed === '.') {
       if (!seen.has('./')) {
@@ -135,7 +191,7 @@ function buildRepairInScope(
       }
     }
   }
-  for (const finding of findings) pushScope(finding.file)
+  for (const finding of actionableFindings) pushScope(finding.file)
   for (const item of failedTask.inScope ?? []) pushScope(item)
   for (const upstream of upstreamTasks) {
     for (const item of upstream.inScope ?? []) pushScope(item)
@@ -150,7 +206,7 @@ function buildRepairInScope(
  */
 export function deriveRepairTask(
   failedTask: TeamTask,
-  findings: readonly { id: string; severity: string; problem: string; requiredFix: string; file?: string; line?: number }[],
+  findings: readonly ReviewFinding[],
   taskSeq: number,
   allTasks?: readonly TeamTask[],
 ): TeamTask {
@@ -160,11 +216,13 @@ export function deriveRepairTask(
     ? []
     : failedTask.dependencies.map((id) => byId.get(id)).filter((t): t is TeamTask => t !== undefined)
 
+  const actionableFindings = findings.filter((f) => f.actionable !== false)
+  const acceptanceSource = actionableFindings.length > 0 ? actionableFindings : findings
   const summary = findings.length > 0
     ? `Review findings (${findings.length}): ${findings.map((f) => `[${f.severity}] ${f.problem}`).join('; ')}`
     : 'Review feedback requires revision.'
-  const acceptance = findings.length > 0
-    ? findings.map((f) => `[${f.id}] ${f.requiredFix.trim()}`)
+  const acceptance = acceptanceSource.length > 0
+    ? acceptanceSource.map((f) => `[${f.id}] ${f.requiredFix.trim()}`)
     : (failedTask.acceptance !== undefined && failedTask.acceptance.length > 0
       ? [...failedTask.acceptance]
       : ['Resolve all issues reported on the failed source task'])
@@ -174,7 +232,8 @@ export function deriveRepairTask(
     : (upstreamVerify.length > 0
       ? [...new Set(upstreamVerify)]
       : ['Verify review findings are resolved'])
-  const inScope = buildRepairInScope(failedTask, findings, upstreamTasks)
+  const outOfScope = collectRepairOutOfScope(failedTask, upstreamTasks)
+  const inScope = buildRepairInScope(failedTask, actionableFindings, upstreamTasks, outOfScope)
 
   return {
     id: `t${taskSeq + 1}`,
@@ -185,13 +244,45 @@ export function deriveRepairTask(
     dependencies: [],
     repairOf: failedTask.id,
     attempt: 0,
-    round: (failedTask.round ?? 0) + 1,
+    round: completedRepairRounds(failedTask, allTasks) + 1,
     kind: 'repair',
     objective: `Resolve review findings from ${failedTask.id} ("${failedTask.subject}")`,
     inScope,
-    ...(failedTask.outOfScope !== undefined && failedTask.outOfScope.length > 0 ? { outOfScope: [...failedTask.outOfScope] } : {}),
+    ...(outOfScope.length > 0 ? { outOfScope } : {}),
     acceptance,
     verify: verifyList,
+    createdAt: now,
+    updatedAt: now,
+  }
+}
+
+/**
+ * Derive a dependent re-review task once a repair task finishes, preserving the
+ * original review assignee and contract so the verification loop closes in-DAG.
+ */
+export function deriveReReviewTask(
+  completedRepair: TeamTask,
+  sourceReview: TeamTask,
+  taskSeq: number,
+): TeamTask {
+  const now = Date.now()
+  const nextRound = (completedRepair.round ?? 1) + 1
+  const baseSubject = sourceReview.subject.replace(/^Re-review(?:\s*\(round\s+\d+\))?:\s*/i, '')
+  return {
+    id: `t${taskSeq + 1}`,
+    subject: `Re-review (round ${nextRound}): ${baseSubject}`,
+    description: `Re-review repair ${completedRepair.id} for ${sourceReview.id}: ${sourceReview.description ?? sourceReview.subject}`,
+    status: 'pending',
+    assignee: sourceReview.assignee,
+    dependencies: [completedRepair.id],
+    attempt: 0,
+    round: nextRound,
+    kind: sourceReview.kind === 'requirements' ? 'requirements' : 'review',
+    ...(sourceReview.objective !== undefined ? { objective: sourceReview.objective } : {}),
+    ...(sourceReview.inScope !== undefined && sourceReview.inScope.length > 0 ? { inScope: [...sourceReview.inScope] } : {}),
+    ...(sourceReview.outOfScope !== undefined && sourceReview.outOfScope.length > 0 ? { outOfScope: [...sourceReview.outOfScope] } : {}),
+    ...(sourceReview.acceptance !== undefined && sourceReview.acceptance.length > 0 ? { acceptance: [...sourceReview.acceptance] } : {}),
+    ...(sourceReview.verify !== undefined && sourceReview.verify.length > 0 ? { verify: [...sourceReview.verify] } : {}),
     createdAt: now,
     updatedAt: now,
   }
@@ -276,6 +367,8 @@ export interface TeamScheduler {
   kickMember(workspace: string, teamId: string, memberName: string, captain?: Agent): Promise<void>
   /** Trigger repair loop for a failed quality task. */
   triggerRepairLoop(workspace: string, teamId: string, taskId: string): Promise<void>
+  /** Optionally trigger a dependent re-review task after a derived repair completes. */
+  triggerReReviewLoop(workspace: string, teamId: string, repairTaskId: string): Promise<void>
 }
 
 /** One completed recursive dependency shown to the assignee. */
@@ -795,7 +888,7 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
         // Check round limit. The captain notification message is appended
         // inside this lock, but steering/acknowledging happens AFTER it —
         // acknowledgeMailbox takes the same team lock and would deadlock.
-        if (hasReachedRoundLimit(task, maxRounds)) {
+        if (hasReachedRoundLimit(task, maxRounds, team.tasks)) {
           ctx.logger.warn(`teams-x: repair loop reached round limit (${maxRounds}) for task ${taskId}; manual intervention required`)
           const message = {
             ...createMessage('teamsx', CAPTAIN_KEY,
@@ -841,6 +934,52 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
         && prepared.derivedAssignee !== prepared.sourceAssignee
       ) {
         await runtime.kickMember(workspace, teamId, prepared.derivedAssignee)
+      }
+    },
+
+    async triggerReReviewLoop(workspace, teamId, repairTaskId) {
+      if (config.repairLoop?.autoReReview !== true) return
+      const stateRoot = stateRootOf(workspace, config)
+      const prepared = await withTeamLock(teamLockKey(stateRoot, teamId), async () => {
+        const team = await readTeam(stateRoot, teamId)
+        if (team === undefined || team.halted === true || team.phase === 'staged') return
+        const completedRepair = team.tasks.find((t) => t.id === repairTaskId)
+        if (
+          completedRepair === undefined
+          || completedRepair.kind !== 'repair'
+          || completedRepair.status !== 'completed'
+          || completedRepair.repairOf === undefined
+        ) return
+        const sourceReview = team.tasks.find((t) => t.id === completedRepair.repairOf)
+        if (sourceReview === undefined || (sourceReview.kind !== 'review' && sourceReview.kind !== 'requirements')) return
+        const existing = team.tasks.find((t) => (
+          (t.kind === 'review' || t.kind === 'requirements')
+          && !TERMINAL_TASK_STATUSES.includes(t.status)
+          && t.dependencies.includes(completedRepair.id)
+        ))
+        if (existing !== undefined) return
+        const reReview = deriveReReviewTask(completedRepair, sourceReview, team.taskSeq)
+        team.tasks.push(reReview)
+        team.taskSeq += 1
+        await writeTeam(stateRoot, team)
+        void appendTeamOperation(stateRoot, teamId, {
+          actor: 'scheduler',
+          action: 'rereview-derived',
+          taskId: reReview.id,
+          detail: `derived from completed repair ${completedRepair.id} (round ${reReview.round ?? 2})`,
+        })
+        ctx.logger.info(`teams-x: derived re-review task ${reReview.id} for completed repair ${completedRepair.id}`)
+        return {
+          reviewer: reReview.assignee,
+          repairAssignee: completedRepair.assignee,
+        }
+      })
+      if (
+        prepared?.reviewer !== undefined
+        && prepared.reviewer !== ''
+        && prepared.reviewer !== prepared.repairAssignee
+      ) {
+        await runtime.kickMember(workspace, teamId, prepared.reviewer)
       }
     },
   }

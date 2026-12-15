@@ -29,7 +29,8 @@ const read = (rel) => readFileSync(join(root, rel), 'utf8')
 /** Every version-shaped string literal in a chunk of text. */
 const semvers = (text) => text.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g) ?? []
 
-const VERSION = JSON.parse(read('package.json')).version
+const manifest = JSON.parse(read('package.json'))
+const VERSION = manifest.version
 
 let failures = 0
 const check = (name, ok, detail = '') => {
@@ -77,6 +78,30 @@ for (const key of ['tab', 'panel.title']) {
   check(`"${key}.plain" twins exist, one per language, without {version}`,
     plain.length === versioned.length && plain.every((text) => !text.includes('{version}')),
     `versioned=${versioned.length} plain=${plain.length}`)
+}
+
+// ── host-version alignment across package.json and READMEs ──
+const dshEngine = manifest.engines?.dsh ?? ''
+const dshMatch = /^>=(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s+</.exec(dshEngine)
+const dshMin = dshMatch?.[1] ?? ''
+check('engines.dsh declares a >=<min> <upper> range', dshMin.length > 0, JSON.stringify(dshEngine))
+
+const dshPeers = Object.entries(manifest.peerDependencies ?? {})
+  .filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
+const mismatchedPeers = dshPeers.filter(([, range]) => range !== `>=${dshMin}`)
+check('all @deepseek-ai/dsh-* peerDependencies match engines.dsh lower bound',
+  dshMin.length > 0 && dshPeers.length > 0 && mismatchedPeers.length === 0,
+  mismatchedPeers.map(([name, range]) => `${name}=${range}`).join(', ') || `${dshPeers.length} peer(s) == >=${dshMin}`)
+
+check('package.json description matches engines.dsh lower bound',
+  dshMin.length > 0 && String(manifest.description ?? '').includes(`dsh ${dshMin}`),
+  String(manifest.description ?? ''))
+
+for (const readme of ['README.md', 'README_ZH.md']) {
+  const text = read(readme)
+  check(`${readme} mentions engines.dsh (${dshEngine})`,
+    dshEngine.length > 0 && text.includes(dshEngine),
+    dshEngine)
 }
 
 console.log(failures === 0

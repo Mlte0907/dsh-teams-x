@@ -18,6 +18,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type TeamProfileConfig } from './profiles.ts';
 import type { MemoryBridgeConfig } from './memory-bridge.ts';
+import type { RepairLoopConfig } from './scheduler.ts';
 export declare const name = "teams-x";
 export declare const inject: string[];
 /** Plugin configuration. */
@@ -46,6 +47,8 @@ export interface Config {
     promptSectionOrder?: number;
     /** Named team profile templates. */
     profiles?: Record<string, TeamProfileConfig>;
+    /** Automatic repair & optional re-review loop settings. */
+    repairLoop?: RepairLoopConfig;
     /** Optional TeamsX ↔ MemoryX HTTP bridge settings. */
     memoryBridge?: MemoryBridgeConfig;
 }

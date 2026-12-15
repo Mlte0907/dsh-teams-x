@@ -1000,21 +1000,51 @@ try {
     }
     check('M6', '原 review 任务 verdict 持久化', teamM.tasks.find((t) => t.id === 't1')?.verdict === 'needs_revision', String(teamM.tasks.find((t) => t.id === 't1')?.verdict))
 
-    // round 上限: round=3 的失败 review 不再派生
+    // round 上限（1-based 语义）: round=1/3 仍可派生对应第 1/3 次修复，round=4 不再派生
     teamM.tasks = teamM.tasks.filter((t) => t.kind !== 'repair')
+    teamM.tasks.push({
+      id: 't1b', subject: 'Review round 1', kind: 'review', description: 'review of t0',
+      status: 'in_progress', dependencies: [], attempt: 0, round: 1, createdAt: now, updatedAt: now,
+    })
+    teamM.taskSeq = 2
+    await state.writeTeam(rootM, teamM)
+    await toolOf(mM.registered, 'teamsx_update_task').execute(
+      { task_id: 't1b', status: 'failed', verdict: 'needs_revision', findings: [{ id: 'f1b', severity: 'medium', problem: 'x1', requiredFix: 'y1' }] },
+      mexec,
+    )
+    const teamM1b = await state.readTeam(rootM, 'repair-team')
+    const repair1b = teamM1b.tasks.find((t) => t.kind === 'repair' && t.repairOf === 't1b')
+    check('M6b', 'round=1 的 review 派生第 1 次 repair (round=1)', repair1b?.round === 1, String(repair1b?.round))
+
+    teamM.tasks = teamM.tasks.filter((t) => t.kind !== 'repair' && t.id !== 't1b')
     teamM.tasks.push({
       id: 't2', subject: 'Review 2', kind: 'review', description: 'review of t0',
       status: 'in_progress', dependencies: [], attempt: 0, round: 3, createdAt: now, updatedAt: now,
     })
-    teamM.taskSeq = 2
+    teamM.taskSeq = 3
     await state.writeTeam(rootM, teamM)
     await toolOf(mM.registered, 'teamsx_update_task').execute(
       { task_id: 't2', status: 'failed', verdict: 'reject', findings: [{ id: 'f2', severity: 'medium', problem: 'x', requiredFix: 'y' }] },
       mexec,
     )
     const teamM2 = await state.readTeam(rootM, 'repair-team')
-    const repairCount = teamM2.tasks.filter((t) => t.kind === 'repair').length
-    check('M7', 'round 已达上限(3)时不再派生 repair', repairCount === 0, `repair count=${repairCount}`)
+    const repairFromR3 = teamM2.tasks.find((t) => t.kind === 'repair' && t.repairOf === 't2')
+    check('M7a', 'round=3 的 review 仍可派生第 3 次 repair (round=3)', repairFromR3?.round === 3, String(repairFromR3?.round))
+
+    teamM.tasks = teamM.tasks.filter((t) => t.kind !== 'repair' && t.id !== 't2')
+    teamM.tasks.push({
+      id: 't3', subject: 'Review 4', kind: 'review', description: 'review of t0',
+      status: 'in_progress', dependencies: [], attempt: 0, round: 4, createdAt: now, updatedAt: now,
+    })
+    teamM.taskSeq = 4
+    await state.writeTeam(rootM, teamM)
+    await toolOf(mM.registered, 'teamsx_update_task').execute(
+      { task_id: 't3', status: 'failed', verdict: 'reject', findings: [{ id: 'f3', severity: 'medium', problem: 'x', requiredFix: 'y' }] },
+      mexec,
+    )
+    const teamM2b = await state.readTeam(rootM, 'repair-team')
+    const repairCount = teamM2b.tasks.filter((t) => t.kind === 'repair').length
+    check('M7', 'round 已达上限(3次修复后 round=4)时不再派生 repair', repairCount === 0, `repair count=${repairCount}`)
 
     // autoDerive=false 关闭自动派生
     const wsM3 = join(sandbox, 'ws-repair-off')

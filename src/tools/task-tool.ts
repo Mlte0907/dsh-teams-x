@@ -54,6 +54,7 @@ export function registerTaskTool(ops: TeamsXOperations): void {
             file: { type: 'string' },
             line: { type: 'number' },
             resolved: { type: 'boolean' },
+            actionable: { type: 'boolean', description: 'Set false for observational-only findings that must not enter repair inScope.' },
           },
         },
         description: 'Structured review findings.',

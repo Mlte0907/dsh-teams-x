@@ -13,7 +13,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { type TeamTask } from './types.ts';
+import { type ReviewFinding, type TeamTask } from './types.ts';
 /** Per-dependency output cap in the assignment prompt. */
 export declare const DEPENDENCY_OUTPUT_MAX_CHARS = 2000;
 /** Combined dependency-output budget in the assignment prompt. */
@@ -30,6 +30,8 @@ export interface RepairLoopConfig {
     readonly maxRounds?: number;
     /** Whether to auto-derive repair tasks after a failed review (default true). */
     readonly autoDerive?: boolean;
+    /** Whether to auto-derive a dependent re-review task when a derived repair completes (default false). */
+    readonly autoReReview?: boolean;
 }
 /** Default max rounds for repair loop. */
 export declare const DEFAULT_REPAIR_MAX_ROUNDS = 3;
@@ -39,21 +41,21 @@ export declare const DEFAULT_REPAIR_MAX_ROUNDS = 3;
 export declare function verdictRequiresRepair(verdict?: string): boolean;
 /**
  * Check if a task has reached the repair round limit.
+ * Uses 1-based review/repair round semantics: a round-1 review has 0 prior
+ * completed repairs, so `maxRounds = 3` allows up to 3 repair rounds.
  */
-export declare function hasReachedRoundLimit(task: TeamTask, maxRounds: number): boolean;
+export declare function hasReachedRoundLimit(task: TeamTask, maxRounds: number, allTasks?: readonly TeamTask[]): boolean;
 /**
  * Derive a repair task from a failed quality task.
  * Links via `repairOf` rather than `dependencies` so the terminal failed source
  * task never blocks dispatch/claim, and populates a complete quality contract.
  */
-export declare function deriveRepairTask(failedTask: TeamTask, findings: readonly {
-    id: string;
-    severity: string;
-    problem: string;
-    requiredFix: string;
-    file?: string;
-    line?: number;
-}[], taskSeq: number, allTasks?: readonly TeamTask[]): TeamTask;
+export declare function deriveRepairTask(failedTask: TeamTask, findings: readonly ReviewFinding[], taskSeq: number, allTasks?: readonly TeamTask[]): TeamTask;
+/**
+ * Derive a dependent re-review task once a repair task finishes, preserving the
+ * original review assignee and contract so the verification loop closes in-DAG.
+ */
+export declare function deriveReReviewTask(completedRepair: TeamTask, sourceReview: TeamTask, taskSeq: number): TeamTask;
 /**
  * Find an open (non-terminal) repair sibling derived from `sourceTaskId`.
  * Used to avoid deriving duplicate repair tasks for the same failed source
@@ -95,6 +97,8 @@ export interface TeamScheduler {
     kickMember(workspace: string, teamId: string, memberName: string, captain?: Agent): Promise<void>;
     /** Trigger repair loop for a failed quality task. */
     triggerRepairLoop(workspace: string, teamId: string, taskId: string): Promise<void>;
+    /** Optionally trigger a dependent re-review task after a derived repair completes. */
+    triggerReReviewLoop(workspace: string, teamId: string, repairTaskId: string): Promise<void>;
 }
 /** One completed recursive dependency shown to the assignee. */
 export interface DependencyOutput {

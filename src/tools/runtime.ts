@@ -494,6 +494,7 @@ export function parseFindings(value: unknown): ReviewFinding[] | undefined {
       ...typeof raw['file'] === 'string' && raw['file'].trim() !== '' ? { file: raw['file'] } : {},
       ...typeof raw['line'] === 'number' ? { line: raw['line'] } : {},
       ...typeof raw['resolved'] === 'boolean' ? { resolved: raw['resolved'] } : {},
+      ...typeof raw['actionable'] === 'boolean' ? { actionable: raw['actionable'] } : {},
     }
   })
 }
@@ -1809,6 +1810,9 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
       await scheduler.kickTeam(workspace, team.id, team.captainSessionId === caller.id ? caller : undefined)
       if (isQualityKind(updated.taskKind) && verdictRequiresRepair(updated.taskVerdict)) {
         await scheduler.triggerRepairLoop(workspace, team.id, updated.task_id)
+      }
+      if (updated.taskKind === 'repair' && updated.status === 'completed') {
+        await scheduler.triggerReReviewLoop(workspace, team.id, updated.task_id)
       }
       return updated
     },

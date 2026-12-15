@@ -51,6 +51,8 @@ export interface ReviewFinding {
   problem: string
   requiredFix: string
   resolved?: boolean
+  /** When false, finding is observational only and must not expand repair `inScope` or required acceptance. */
+  actionable?: boolean
 }
 
 /** One acceptance criterion result recorded at completion. */

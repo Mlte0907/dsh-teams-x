@@ -88,20 +88,18 @@ dsh plugin --profile web add "$(pwd)"
 | 会话内团队卡片 | `teamsx/*` 事件折叠为消息流内卡片：成员状态可点开 transcript、任务摘要实时更新——零宿主改动，宿主缺能力自动降级 |
 | `/teamsx` 命令 | 输入框斜杠命令一键呼出团队面板 |
 
-全套由功能套件守护：**173 用例**（`pnpm verify` 内含 `scripts/full-functional-test.mjs`）。
+全套由功能与集成套件守护（`npm run verify` 内含 `scripts/full-functional-test.mjs` 与 `tests/*.test.mjs`）。
 
-## 工具集（13 个 `teamsx_*` 工具）
+## 工具集（6 个收敛 `teamsx_*` 工具）
 
 | 工具 | 说明 |
 | --- | --- |
-| `teamsx_create` | 创建团队；`approval="required"` 走两阶段 staged 计划流 |
-| `teamsx_add_member` / `teamsx_remove_member` | 成员增删；staged 时仅登记计划行 |
-| `teamsx_edit_plan` / `teamsx_approve` | 原子批量修订 staged 计划 / 显式批准运行 |
-| `teamsx_create_task` | 创建任务（DAG 依赖 + 质量门契约） |
-| `teamsx_claim_task` / `teamsx_update_task` | 认领（attempt_id 能力）与状态推进 |
-| `teamsx_reassign_task` | 原子重派/重试/队长接管（旧 attempt 先失效再中断） |
-| `teamsx_send_message` / `teamsx_status` | 持久信箱消息 / 团队快照轮询 |
-| `teamsx_resume` / `teamsx_delete` | 恢复停止的团队 / 归档并退出 |
+| `teamsx_team` | `create`（`approval="required"` 走两阶段 staged 计划流）/ `approve` / `halt` / `resume` / `delete` |
+| `teamsx_plan` | `add_member` / `remove_member` / `create_task`（支持质量契约，staged 与 running 期均可用）/ `edit_batch`（仅 staged 计划） |
+| `teamsx_task` | `claim`（返回 `attempt_id`）/ `progress` / `update`（提交结果与质量门字段）/ `reassign`（重派或 `assignee="captain"` 影子接管） |
+| `teamsx_message` | 持久信箱消息与成员唤醒（`to="captain"` 或成员名） |
+| `teamsx_status` | 团队快照与收件箱状态读取 |
+| `teamsx_artifact` | 读取超长任务输出落盘到 `artifacts/` 的完整内容 |
 
 ## 工程亮点
 
