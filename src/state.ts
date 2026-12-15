@@ -532,6 +532,7 @@ function isTeamTask(value: unknown): value is TeamTask {
     && isOptionalString(value['handoffId'])
     && (value['reassigning'] === undefined || typeof value['reassigning'] === 'boolean')
     && (value['kind'] === undefined || typeof value['kind'] === 'string')
+    && isOptionalString(value['repairOf'])
     && isFiniteNumber(value['createdAt'])
     && isFiniteNumber(value['updatedAt'])
 }

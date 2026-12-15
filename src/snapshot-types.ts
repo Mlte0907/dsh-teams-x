@@ -71,6 +71,7 @@ export interface TeamActivityTask {
   readonly dependencies: readonly string[]
   readonly depth: number
   readonly kind?: string
+  readonly repairOf?: string
   readonly round?: number
   readonly verdict?: string
   /** Execution attempt generation (>=1 after first claim; bumped on retry). */

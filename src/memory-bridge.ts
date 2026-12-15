@@ -107,7 +107,7 @@ function isRepairResolvedForTask(tasks: readonly TeamTask[], sourceTask: TeamTas
     candidate.id !== sourceTask.id
     && candidate.kind === 'repair'
     && candidate.status === 'completed'
-    && candidate.dependencies.includes(sourceTask.id)
+    && (candidate.repairOf === sourceTask.id || candidate.dependencies.includes(sourceTask.id))
   ))
 }
 

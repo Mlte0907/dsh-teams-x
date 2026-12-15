@@ -129,6 +129,8 @@ export interface TeamTask {
   /** A handoff is quiescing the old owner; the scheduler must not dispatch it yet. */
   reassigning?: boolean
   kind?: TaskKind
+  /** Source task id this repair task was derived from (does not block execution via dependencies). */
+  repairOf?: string
   round?: number
   verdict?: ReviewVerdict
   findings?: ReviewFinding[]

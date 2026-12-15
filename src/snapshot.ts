@@ -171,6 +171,7 @@ export async function assembleTeamSnapshot(
       dependencies: task.dependencies,
       depth: depths.get(task.id) ?? 0,
       ...task.kind === undefined ? {} : { kind: task.kind },
+      ...task.repairOf === undefined ? {} : { repairOf: task.repairOf },
       ...task.round === undefined ? {} : { round: task.round },
       ...task.verdict !== undefined ? { verdict: task.verdict } : {},
       ...task.attempt === undefined ? {} : { attempt: task.attempt },

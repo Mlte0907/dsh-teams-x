@@ -984,7 +984,17 @@ try {
     const repair = teamM.tasks.find((t) => t.kind === 'repair')
     check('M2', '自动派生 repair 任务', repair !== undefined, 'no repair task found')
     if (repair) {
-      check('M3', 'repair 依赖失败任务 t1', repair.dependencies.includes('t1'), JSON.stringify(repair.dependencies))
+      check(
+        'M3',
+        'repair 通过 repairOf 溯源 t1（无死依赖）且自动补全契约',
+        repair.repairOf === 't1'
+          && repair.dependencies.length === 0
+          && typeof repair.objective === 'string' && repair.objective.length > 0
+          && Array.isArray(repair.inScope) && repair.inScope.length > 0
+          && Array.isArray(repair.acceptance) && repair.acceptance.length > 0
+          && Array.isArray(repair.verify) && repair.verify.length > 0,
+        JSON.stringify({ repairOf: repair.repairOf, dependencies: repair.dependencies, inScope: repair.inScope }),
+      )
       check('M4', 'repair round = 1(失败任务 round+1)', repair.round === 1, String(repair.round))
       check('M5', 'repair 主题含 Repair: 前缀且 findings 摘要入 description', repair.subject === 'Repair: Review deliverable' && repair.description.includes('[high] 崩溃'), `${repair.subject} / ${repair.description}`)
     }

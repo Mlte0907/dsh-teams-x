@@ -228,13 +228,17 @@ function TaskStreamCard({ task, t, onOpen }: {
           {t(statusKey)}
         </span>
         {task.depth > 0 && <span className={css.chip}>{t('task.depth', { depth: task.depth })}</span>}
-        {task.kind === 'repair' && task.dependencies.length > 0 && (
-          <span
-            className={css.chip}
-            data-note="source"
-            title={t('task.sourceTitle', { taskId: task.dependencies[0] ?? '' })}
-          >{`↻ ${task.dependencies[0] ?? ''}`}</span>
-        )}
+        {(() => {
+          const repairSource = task.repairOf ?? task.dependencies[0]
+          if (task.kind !== 'repair' || repairSource === undefined || repairSource === '') return null
+          return (
+            <span
+              className={css.chip}
+              data-note="source"
+              title={t('task.sourceTitle', { taskId: repairSource })}
+            >{`↻ ${repairSource}`}</span>
+          )
+        })()}
         {typeof task.progressCount === 'number' && task.progressCount > 0 && (
           <span className={css.chip} data-note="progress" title={task.progressLatest ?? ''}>
             {`${task.progressCount}×${t('op.task-progress')}`}

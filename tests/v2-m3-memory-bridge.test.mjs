@@ -517,3 +517,150 @@ test('M3-5: TeamsX degrades cleanly without throwing when MemoryX is unreachable
     await rm(ws, { recursive: true, force: true })
   }
 })
+
+test('M3-6: review failure derives executable repair task with full contract, unblocked claim, completion, and MemoryX repaired outcome', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'teamsx-m3-repair-e2e-'))
+  const stateRoot = join(ws, '.teams-x')
+  const savedPayloads = []
+  let seq = 0
+  const mock = await startMockMemoryServer(async (req) => {
+    if (req.method === 'GET' && req.url === '/health') return { body: { ok: true } }
+    if (req.method === 'POST' && req.url === '/api/recall') return { body: { ok: true, hits: [] } }
+    if (req.method === 'POST' && req.url === '/api/save') {
+      seq += 1
+      savedPayloads.push(req.body)
+      return {
+        body: {
+          ok: true,
+          card: { id: `card-${seq}`, hall: req.body.hall, title: req.body.title },
+        },
+      }
+    }
+    return { status: 404 }
+  })
+
+  try {
+    const h = makeHarness(ws, { captainId: 'cap-repair' })
+    toolsMod.registerTeamsXTools(h.ctx, {
+      stateDir: '.teams-x',
+      memberProvider: 'mock-spawn',
+      maxMembers: 6,
+      memoryBridge: { enabled: true, baseUrl: mock.baseUrl },
+    })
+    const cap = h.makeAgent('cap-repair', ws)
+    h.agents.set('cap-repair', cap)
+    const capExec = { agent: cap, signal: SIGNAL() }
+    const teamTool = toolByName(h.registeredTools, 'teamsx_team')
+    const planTool = toolByName(h.registeredTools, 'teamsx_plan')
+    const taskTool = toolByName(h.registeredTools, 'teamsx_task')
+
+    await teamTool.execute({
+      action: 'create',
+      name: 'repair-e2e-team',
+      description: 'Verify D1/D2 repair loop end to end',
+      approval: 'required',
+    }, capExec)
+    await planTool.execute({ action: 'add_member', name: 'eng', role: 'engineer' }, capExec)
+    await planTool.execute({ action: 'add_member', name: 'rev', role: 'reviewer' }, capExec)
+    await planTool.execute({
+      action: 'create_task',
+      subject: 'Implement lock guard',
+      assignee: 'eng',
+      kind: 'implementation',
+      objective: 'Add lock guard around writeTeam',
+      inScope: ['src/state.ts'],
+      acceptance: ['Locked mutations'],
+      verify: ['npm run verify'],
+    }, capExec)
+    await planTool.execute({
+      action: 'create_task',
+      subject: 'Review lock guard',
+      description: 'Review t1 lock guard',
+      assignee: 'rev',
+      dependencies: ['t1'],
+      kind: 'review',
+      objective: 'Verify lock safety',
+      acceptance: ['No unlocked writes'],
+    }, capExec)
+    await teamTool.execute({ action: 'approve', confirmation: 'User clicked 批准并运行' }, capExec)
+
+    const eng = h.agents.get('child-1')
+    const engExec = { agent: eng, signal: SIGNAL() }
+    eng.status = 'running'
+    const c1 = await taskTool.execute({ action: 'claim', task_id: 't1' }, engExec)
+    await taskTool.execute({ action: 'update', task_id: 't1', attempt_id: c1.attempt_id, status: 'in_progress' }, engExec)
+    await taskTool.execute({
+      action: 'update',
+      task_id: 't1',
+      attempt_id: c1.attempt_id,
+      status: 'completed',
+      output: 'Added withTeamLock wrapper around writeTeam.',
+      changedPaths: ['src/state.ts'],
+      acceptanceResults: [{ criterion: 'Locked mutations', status: 'passed', evidence: 'verified' }],
+      commandsRun: [{ command: 'npm run verify', status: 'passed', exitCode: 0 }],
+    }, engExec)
+    eng.status = 'idle'
+
+    const rev = h.agents.get('child-2')
+    const revExec = { agent: rev, signal: SIGNAL() }
+    rev.status = 'running'
+    const c2 = await taskTool.execute({ action: 'claim', task_id: 't2' }, revExec)
+    await taskTool.execute({ action: 'update', task_id: 't2', attempt_id: c2.attempt_id, status: 'in_progress' }, revExec)
+    await taskTool.execute({
+      action: 'update',
+      task_id: 't2',
+      attempt_id: c2.attempt_id,
+      status: 'failed',
+      verdict: 'needs_revision',
+      output: 'Found missing lock release on error path.',
+      findings: [{
+        id: 'f-lock-1',
+        severity: 'high',
+        problem: 'Lock entry leaked on error',
+        requiredFix: 'Use try/finally to release lock',
+        file: 'src/state.ts',
+        line: 210,
+      }],
+    }, revExec)
+    rev.status = 'idle'
+
+    const afterFail = await stateMod.readTeam(stateRoot, 'repair-e2e-team')
+    const t3 = afterFail.tasks.find((t) => t.id === 't3')
+    assert.ok(t3, 'expected scheduler to derive repair task t3')
+    assert.equal(t3.kind, 'repair')
+    assert.equal(t3.repairOf, 't2')
+    assert.deepEqual(t3.dependencies, [])
+    assert.equal(t3.assignee, 'eng')
+    assert.match(t3.objective ?? '', /t2/)
+    assert.ok(t3.inScope?.includes('src/state.ts'))
+    assert.deepEqual(t3.acceptance, ['[f-lock-1] Use try/finally to release lock'])
+    assert.ok(t3.verify?.includes('npm run verify'))
+    assert.equal(t3.status, 'claimed', 'idle implementer eng should be kicked automatically for derived repair t3')
+
+    // Complete t3 end-to-end as eng
+    eng.status = 'running'
+    const c3 = await taskTool.execute({ action: 'claim', task_id: 't3' }, engExec)
+    await taskTool.execute({ action: 'update', task_id: 't3', attempt_id: c3.attempt_id, status: 'in_progress' }, engExec)
+    const completedRepair = await taskTool.execute({
+      action: 'update',
+      task_id: 't3',
+      attempt_id: c3.attempt_id,
+      status: 'completed',
+      output: 'Wrapped lock release in try/finally and passed verify.',
+      changedPaths: ['src/state.ts'],
+      acceptanceResults: [{ criterion: '[f-lock-1] Use try/finally to release lock', status: 'passed', evidence: 'fixed' }],
+      commandsRun: [{ command: 'npm run verify', status: 'passed', exitCode: 0 }],
+    }, engExec)
+    assert.equal(completedRepair.status, 'completed')
+    eng.status = 'idle'
+
+    const deleted = await teamTool.execute({ action: 'delete' }, capExec)
+    assert.equal(deleted.promoted_memories?.length, 2)
+    const pitfallCard = savedPayloads.find((p) => p.hall === 'pitfalls')
+    assert.ok(pitfallCard, 'expected MemoryX pitfalls card')
+    assert.equal(pitfallCard.outcome, 'repaired')
+  } finally {
+    await mock.close()
+    await rm(ws, { recursive: true, force: true })
+  }
+})

@@ -43,14 +43,17 @@ export declare function verdictRequiresRepair(verdict?: string): boolean;
 export declare function hasReachedRoundLimit(task: TeamTask, maxRounds: number): boolean;
 /**
  * Derive a repair task from a failed quality task.
- * The repair task depends on the failed task, has round+1, and summarizes the findings.
+ * Links via `repairOf` rather than `dependencies` so the terminal failed source
+ * task never blocks dispatch/claim, and populates a complete quality contract.
  */
 export declare function deriveRepairTask(failedTask: TeamTask, findings: readonly {
     id: string;
     severity: string;
     problem: string;
     requiredFix: string;
-}[], taskSeq: number): TeamTask;
+    file?: string;
+    line?: number;
+}[], taskSeq: number, allTasks?: readonly TeamTask[]): TeamTask;
 /**
  * Find an open (non-terminal) repair sibling derived from `sourceTaskId`.
  * Used to avoid deriving duplicate repair tasks for the same failed source
