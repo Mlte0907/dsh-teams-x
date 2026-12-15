@@ -27,7 +27,7 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
 
 /** Every version-shaped string literal in a chunk of text. */
-const semvers = (text) => text.match(/\d+\.\d+\.\d+/g) ?? []
+const semvers = (text) => text.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g) ?? []
 
 const VERSION = JSON.parse(read('package.json')).version
 
