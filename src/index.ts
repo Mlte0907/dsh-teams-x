@@ -115,7 +115,7 @@ ${profilesText}`
 export function usageSectionText(toolNames: string, profilesText?: string): string {
   const base = `When the user asks to run something with TeamsX (e.g. "use TeamsX to do X"), you are the captain of a multi-agent team. Follow this protocol:
 1. Call teamsx_team(action="create") with a team name, goal description, and approval="required". This creates a staged plan and must not spawn members or schedule work. Use approval="automatic" only when the user explicitly asks to skip review and run immediately. You can pass profile=template-name or include profile=template-name in description.
-2. Call teamsx_plan(action="add_member") once per role the goal needs (researcher, engineer, reviewer, ...). Set context="fork" when a member benefits from inheriting your current context, or omit/"fresh" for a clean session. By default a member snapshots your current provider/model/reasoning route.
+2. Call teamsx_plan(action="add_member") once per role the goal needs (researcher, engineer, reviewer, ...). Set context="fork" when a member benefits from inheriting your current context, or omit/"fresh" for a clean session (fresh members may optionally set preset, e.g. agentx-research or agentx-worker when AgentX is installed). By default a member snapshots your current provider/model/reasoning route.
 3. Call teamsx_plan(action="create_task") to build the smallest useful task DAG while staged. Every task needs a non-empty subject. Independent work should be parallel; dependencies are only genuine prerequisites. When staged roster & DAG are ready, ask the user to decide with ask_user_question — one question, header "TeamsX 计划审批", options exactly ["批准并运行", "回聊天修改", "放弃计划"], question text summarizing the plan in one or two sentences. Map the answer: 批准并运行 → teamsx_team(action="approve", confirmation=...); 回聊天修改 → ask what to change, then teamsx_plan(action="edit_batch"), re-ask after revising; 放弃计划 → teamsx_team(action="delete"). Never call approve without that selection, and never call it during the planning turn.
 4. After approval, members spawn atomically and the scheduler starts ready work. Lead by delegation: monitor with teamsx_status, read spilled outputs with teamsx_artifact, send guidance with teamsx_message, and let idle teammates execute ready work. While running, you can still call teamsx_plan(action="create_task") or add_member to append follow-up tasks (such as re-review after a repair). Never wait for an unassigned member to produce work it was never given.
 5. If the user asks to pause a running member, its open attempt stays parked; resume it with teamsx_message so it continues the same attempt_id. To change owner or take over, call teamsx_task(action="reassign"). Use assignee="captain" only for one ready task that you will finish in this same turn (shadow takeover returns the task automatically at turn end).
@@ -130,6 +130,65 @@ Tools: ${toolNames}`
 ${profilesText}`
   }
   return base
+}
+
+/** Raised by {@link readJsonBody} when the request body exceeds `maxBytes`. */
+class BodyTooLargeError extends Error {
+  code = 'BODY_TOO_LARGE' as const
+  constructor() { super('request body is too large') }
+}
+
+/**
+ * Read a request body as UTF-8 text, rejecting with {@link BodyTooLargeError}
+ * (and destroying the socket) once more than `maxBytes` have arrived, so an
+ * oversized or endless upload cannot buffer unbounded memory.
+ */
+async function readJsonBody(req: import('node:http').IncomingMessage, maxBytes: number): Promise<string> {
+  const chunks: Buffer[] = []
+  let size = 0
+  let settled = false
+  return new Promise<string>((resolve, reject) => {
+    const cleanup = (): void => {
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+    }
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += part.length
+      if (size > maxBytes) {
+        settled = true
+        cleanup()
+        // Pause instead of destroying the socket so the handler can flush 413
+        // cleanly before closing the connection.
+        req.pause()
+        reject(new BodyTooLargeError())
+        return
+      }
+      chunks.push(part)
+    }
+    const onEnd = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+    const onError = (error: unknown): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+  })
+}
+
+/** Whether a thrown value is the size guard's rejection (duck-typed by code). */
+function isBodyTooLarge(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && (error as { code?: unknown }).code === 'BODY_TOO_LARGE'
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -193,20 +252,28 @@ export function apply(ctx: Context, config: Config): void {
       path: '/plugins/dsh-teams-x/state',
       handler: async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://x')
-        const roots = workspaceRegistry.list().map((workspace) => ({
-          workspace: workspace.title,
-          stateRoot: join(workspace.path, resolved.stateDir),
-        }))
-        // ?archived=1 serves teams moved to archive/ (post-delete review).
-        const snapshots = url.searchParams.get('archived') === '1'
-          ? await collectArchivedTeamsActivity(ctx, roots)
-          : await collectTeamsActivity(ctx, roots)
-        const body = JSON.stringify({ teams: snapshots })
-        res.writeHead(200, {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-        })
-        res.end(body)
+        try {
+          const roots = workspaceRegistry.list().map((workspace) => ({
+            workspace: workspace.title,
+            stateRoot: join(workspace.path, resolved.stateDir),
+          }))
+          // ?archived=1 serves teams moved to archive/ (post-delete review).
+          const snapshots = url.searchParams.get('archived') === '1'
+            ? await collectArchivedTeamsActivity(ctx, roots)
+            : await collectTeamsActivity(ctx, roots)
+          const body = JSON.stringify({ teams: snapshots })
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(body)
+        } catch (error: unknown) {
+          // A poll must never surface as an unhandled rejection from a route
+          // handler; answer 500 so the panel can show a recoverable error.
+          ctx.logger.warn(`teams-x: activity route failed: ${String(error)}`)
+          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ error: 'failed to collect team activity' }))
+        }
       },
     }), 'teams-x: activity route')
 
@@ -221,16 +288,16 @@ export function apply(ctx: Context, config: Config): void {
         }
         let payload: { sessionId?: unknown; teamId?: unknown }
         try {
-          const chunks: Buffer[] = []
-          const raw = await new Promise<string>((resolve, reject) => {
-            req.on('data', (chunk) => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) })
-            req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-            req.on('error', reject)
-          })
+          const raw = await readJsonBody(req, 1_000_000)
           payload = raw.trim() === '' ? {} : JSON.parse(raw) as { sessionId?: unknown; teamId?: unknown }
-        } catch {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          res.end(JSON.stringify({ error: 'invalid request body' }))
+        } catch (error) {
+          const tooLarge = isBodyTooLarge(error)
+          res.writeHead(tooLarge ? 413 : 400, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            ...(tooLarge ? { connection: 'close' } : {}),
+          })
+          res.end(JSON.stringify({ error: tooLarge ? 'request body is too large' : 'invalid request body' }))
           return
         }
         const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
@@ -281,16 +348,16 @@ export function apply(ctx: Context, config: Config): void {
         }
         let payload: { sessionId?: unknown; teamId?: unknown; memberName?: unknown }
         try {
-          const chunks: Buffer[] = []
-          const raw = await new Promise<string>((resolve, reject) => {
-            req.on('data', (chunk) => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) })
-            req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-            req.on('error', reject)
-          })
+          const raw = await readJsonBody(req, 1_000_000)
           payload = raw.trim() === '' ? {} : JSON.parse(raw) as typeof payload
-        } catch {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          res.end(JSON.stringify({ error: 'invalid request body' }))
+        } catch (error) {
+          const tooLarge = isBodyTooLarge(error)
+          res.writeHead(tooLarge ? 413 : 400, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            ...(tooLarge ? { connection: 'close' } : {}),
+          })
+          res.end(JSON.stringify({ error: tooLarge ? 'request body is too large' : 'invalid request body' }))
           return
         }
         const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
@@ -346,27 +413,18 @@ export function apply(ctx: Context, config: Config): void {
         }
         let payload: Record<string, unknown>
         try {
-          const chunks: Buffer[] = []
-          let size = 0
-          const raw = await new Promise<string>((resolve, reject) => {
-            req.on('data', (chunk) => {
-              const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-              size += part.length
-              if (size > 1_000_000) {
-                reject(new Error('request body is too large'))
-                return
-              }
-              chunks.push(part)
-            })
-            req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-            req.on('error', reject)
-          })
+          const raw = await readJsonBody(req, 1_000_000)
           const parsed: unknown = raw.trim() === '' ? {} : JSON.parse(raw)
           if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('body must be an object')
           payload = parsed as Record<string, unknown>
         } catch (error: unknown) {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'invalid request body' }))
+          const tooLarge = isBodyTooLarge(error)
+          res.writeHead(tooLarge ? 413 : 400, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            ...(tooLarge ? { connection: 'close' } : {}),
+          })
+          res.end(JSON.stringify({ error: tooLarge ? 'request body is too large' : error instanceof Error ? error.message : 'invalid request body' }))
           return
         }
         const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''

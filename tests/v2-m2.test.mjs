@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,6 +23,14 @@ function makeHarness(cwd, opts = {}) {
   const agents = new Map()
   const listeners = new Map()
   const spawnProviders = []
+  // Web-surface capture: `apply()` registers its raw routes through
+  // ctx.get('webServer').register(...); keep them so handlers can be driven
+  // with fake req/res. The connection gate admits every request by default.
+  const routes = []
+  const logs = { warn: [], error: [] }
+  const webServer = opts.webServer ?? { register: (route) => { routes.push(route); return () => {} } }
+  const workspaceRegistry = opts.workspaceRegistry ?? { list: () => [{ title: 'ws', path: cwd }] }
+  const connection = opts.connection ?? { admit: () => ({ peer: { kind: 'test' } }) }
   let childSeq = 0
 
   const makeCtx = (extra = {}) => ({
@@ -44,8 +53,8 @@ function makeHarness(cwd, opts = {}) {
     logger: {
       debug: () => {},
       info: () => {},
-      warn: () => {},
-      error: () => {},
+      warn: (message) => { logs.warn.push(String(message)) },
+      error: (message) => { logs.error.push(String(message)) },
     },
     agents,
     sessions: { get: () => undefined },
@@ -62,7 +71,7 @@ function makeHarness(cwd, opts = {}) {
         return undefined
       },
       startActivation: async (spec) => {
-        spawnProviders.push({ provider: spec.provider, label: spec.label })
+        spawnProviders.push({ provider: spec.provider, label: spec.label, agentPreset: spec.agentPreset })
         const childId = `child-${++childSeq}`
         const childRestricted = []
         const childAgent = makeAgent(childId, cwd, { restricted: childRestricted })
@@ -83,7 +92,12 @@ function makeHarness(cwd, opts = {}) {
       return () => {}
     },
     effect: (fn) => fn(),
-    get: (name) => (name === 'tools' ? extra.tools : name === 'systemPrompt' ? extra.systemPrompt : undefined),
+    get: (name) => (name === 'tools' ? extra.tools
+      : name === 'systemPrompt' ? extra.systemPrompt
+        : name === 'webServer' ? webServer
+          : name === 'workspaceRegistry' ? workspaceRegistry
+            : name === 'connection' ? connection
+              : undefined),
   })
 
   function makeAgent(id, agentCwd, extra = {}) {
@@ -100,9 +114,9 @@ function makeHarness(cwd, opts = {}) {
       ctx: agentCtx,
       session: {
         id,
-        header: { id, cwd: agentCwd },
+        header: { id, cwd: agentCwd, ...(extra.parentSession ? { parentSession: extra.parentSession } : {}) },
         append: () => {},
-        ownEvents: () => [],
+        ownEvents: () => extra.ownEvents ?? [],
         requestHeader: () => ({ config: { provider: 'prov-a', model: 'model-a' } }),
       },
       options: { provider: 'prov-a', model: 'model-a' },
@@ -117,7 +131,7 @@ function makeHarness(cwd, opts = {}) {
   }
 
   const ctx = makeCtx()
-  return { ctx, registeredTools, promptSections, agents, spawnProviders, makeAgent }
+  return { ctx, registeredTools, promptSections, agents, spawnProviders, makeAgent, listeners, logs, routes, workspaceRegistry }
 }
 
 const toolByName = (list, name) => list.find((t) => t.name === name)
@@ -408,6 +422,171 @@ test('on-demand system prompt renders compact trigger when idle and full protoco
     const activeText = section.text({ agent: cap, session: cap.session })
     assert.ok(activeText.length > idleText.length * 2, `expected full protocol (${activeText.length}) > 2x idle (${idleText.length})`)
     assert.match(activeText, /teamsx_artifact/)
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('W2: agent/created listener tolerates corrupted team.json without throwing', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'teamsx-v2-corrupt-'))
+  const stateDir = '.teams-x'
+  const teamId = 'corrupt-team'
+  try {
+    const h = makeHarness(ws)
+    toolsMod.registerTeamsXTools(h.ctx, { stateDir, memberProvider: 'mock-spawn', maxMembers: 6 })
+    const createdListeners = h.listeners.get('agent/created') ?? []
+    assert.ok(createdListeners.length > 0, 'expected the agent/created member listener to be registered')
+
+    // A team directory whose team.json is not valid JSON: the listener must
+    // log and return instead of throwing into the host event chain.
+    const teamDir = join(ws, stateDir, teamId)
+    await mkdir(teamDir, { recursive: true })
+    await writeFile(join(teamDir, 'team.json'), '{ bad')
+
+    const child = h.makeAgent('child-corrupt', ws, {
+      parentSession: 'cap-corrupt',
+      ownEvents: [{
+        seq: 1,
+        type: 'subagent/descriptor',
+        data: { version: 3, mode: 'continuable', provider: 'mock-spawn', label: `teamsx:${teamId}:eng` },
+      }],
+    })
+    h.logs.warn.length = 0
+    for (const listener of createdListeners) {
+      assert.doesNotThrow(() => listener({ agent: child, source: 'startup' }))
+    }
+    assert.ok(
+      h.logs.warn.some((message) => message.includes('skipping member runtime')),
+      `expected a "skipping member runtime" warn, got: ${JSON.stringify(h.logs.warn)}`,
+    )
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('W5: /halt rejects oversized body with 413 and /state returns 500 on collector error', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'teamsx-v2-routes-'))
+  try {
+    const h = makeHarness(ws)
+    indexMod.apply(h.ctx, { stateDir: '.teams-x', memberProvider: 'mock-spawn' })
+    const route = (path) => {
+      const found = h.routes.find((candidate) => candidate.path === path)
+      assert.ok(found, `expected route ${path} to be registered, got: ${h.routes.map((r) => r.path).join(', ')}`)
+      return found
+    }
+    const makeReq = (method, url) => {
+      const req = new EventEmitter()
+      req.method = method
+      req.url = url
+      req.headers = {}
+      req.socket = { destroyed: false }
+      // A real IncomingMessage exposes pause() / destroy(); the size guard
+      // pauses the stream and replies 413 with connection: close instead of
+      // tearing down the socket immediately.
+      req.paused = false
+      req.pause = () => { req.paused = true; return req }
+      req.destroyed = false
+      req.destroy = () => { req.destroyed = true; return req }
+      return req
+    }
+    const makeRes = () => {
+      const res = { statusCode: undefined, headers: undefined, body: '' }
+      res.writeHead = (status, headers) => { res.statusCode = status; res.headers = headers; return res }
+      res.end = (body = '') => { res.body = String(body) }
+      return res
+    }
+
+    // Oversized /halt body (> 1 MB) must be refused with 413 before parsing.
+    const halt = route('/plugins/dsh-teams-x/halt')
+    const reqHalt = makeReq('POST', '/plugins/dsh-teams-x/halt')
+    const resHalt = makeRes()
+    const haltDone = halt.handler(reqHalt, resHalt)
+    const chunk = Buffer.alloc(64 * 1024, 0x61)
+    for (let i = 0; i < 17; i += 1) reqHalt.emit('data', chunk) // 17 × 64 KiB = 1,114,112 bytes
+    if (!reqHalt.paused && reqHalt.destroyed !== true) reqHalt.emit('end')
+    await haltDone
+    // Trailing data after pause must be ignored cleanly without throwing.
+    reqHalt.emit('data', chunk)
+    assert.equal(resHalt.statusCode, 413)
+    assert.equal(resHalt.headers?.connection, 'close')
+    assert.equal(reqHalt.paused, true)
+    assert.equal(reqHalt.destroyed, false)
+    assert.match(resHalt.body, /too large/)
+
+    // A failing activity collector must surface as 500 from /state, not as an
+    // unhandled rejection inside the route handler: a state root that is a
+    // regular file makes readdir() fail with ENOTDIR (collectTeamsActivity only
+    // skips ENOENT), so the error propagates out of the collector.
+    const blockedWorkspace = join(ws, 'ws-blocked')
+    await mkdir(blockedWorkspace, { recursive: true })
+    await writeFile(join(blockedWorkspace, '.teams-x'), '')
+    h.workspaceRegistry.list = () => [{ title: 'blocked', path: blockedWorkspace }]
+    const stateRoute = route('/plugins/dsh-teams-x/state')
+    const resState = makeRes()
+    await stateRoute.handler(makeReq('GET', '/plugins/dsh-teams-x/state'), resState)
+    assert.equal(resState.statusCode, 500)
+    assert.match(resState.body, /failed to collect team activity/)
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('preset linkage: add_member and profile forward agentPreset on spawn and reject fork+preset', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'teamsx-v2-preset-'))
+  const stateRoot = join(ws, '.teams-x')
+  try {
+    const h = makeHarness(ws)
+    toolsMod.registerTeamsXTools(h.ctx, {
+      stateDir: '.teams-x',
+      memberProvider: 'mock-spawn',
+      maxMembers: 6,
+      profiles: {
+        'agentx-pair': {
+          description: 'Use AgentX worker preset',
+          members: [{ name: 'worker', role: 'engineer', preset: 'agentx-worker' }],
+          tasks: [{ id: 't1', subject: 'Implement change', assignee: 'worker' }],
+        },
+      },
+    })
+    const cap = h.makeAgent('cap-preset', ws)
+    h.agents.set('cap-preset', cap)
+    const capExec = { agent: cap, signal: SIGNAL() }
+    const teamTool = toolByName(h.registeredTools, 'teamsx_team')
+    const planTool = toolByName(h.registeredTools, 'teamsx_plan')
+
+    await teamTool.execute({
+      action: 'create',
+      name: 'preset-team',
+      profile: 'agentx-pair',
+      approval: 'required',
+    }, capExec)
+
+    const added = await planTool.execute({
+      action: 'add_member',
+      name: 'scout',
+      role: 'researcher',
+      preset: 'agentx-research',
+    }, capExec)
+    assert.equal(added.preset, 'agentx-research')
+
+    await assert.rejects(
+      () => planTool.execute({
+        action: 'add_member',
+        name: 'bad-fork',
+        context: 'fork',
+        preset: 'agentx-worker',
+      }, capExec),
+      /cannot be combined with context="fork"/,
+    )
+
+    const persisted = await stateMod.readTeam(stateRoot, 'preset-team')
+    assert.equal(persisted.members.find((m) => m.name === 'worker')?.preset, 'agentx-worker')
+    assert.equal(persisted.members.find((m) => m.name === 'scout')?.preset, 'agentx-research')
+
+    await teamTool.execute({ action: 'approve', confirmation: 'go' }, capExec)
+    const byLabel = new Map(h.spawnProviders.map((s) => [s.label, s.agentPreset]))
+    assert.equal(byLabel.get('teamsx:preset-team:worker'), 'agentx-worker')
+    assert.equal(byLabel.get('teamsx:preset-team:scout'), 'agentx-research')
   } finally {
     await rm(ws, { recursive: true, force: true })
   }

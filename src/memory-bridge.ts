@@ -25,6 +25,8 @@ export interface MemoryBridgeConfig {
   memoryxHome?: string
   /** Per-request timeout in ms (default `1500`). */
   timeoutMs?: number
+  /** Health-probe timeout in ms, capped by timeoutMs (default `300`). */
+  probeTimeoutMs?: number
   /** Auto-recall project context on `teamsx_team(action="create")` (default `true`). */
   autoRecallOnCreate?: boolean
   /** Auto-promote curated summary & pitfalls on `teamsx_team(action="delete")` (default `true`). */
@@ -272,6 +274,7 @@ export class TeamsXMemoryBridge {
   private readonly explicitBaseUrl: string | undefined
   private readonly memoryxHome: string
   private readonly timeoutMs: number
+  private readonly probeTimeoutMs: number
   private unreachableUntil = 0
 
   constructor(config: MemoryBridgeConfig = {}, logger?: MemoryBridgeLogger) {
@@ -284,6 +287,7 @@ export class TeamsXMemoryBridge {
     this.timeoutMs = typeof config.timeoutMs === 'number' && config.timeoutMs > 0
       ? config.timeoutMs
       : DEFAULT_TIMEOUT_MS
+    this.probeTimeoutMs = typeof config.probeTimeoutMs === 'number' && config.probeTimeoutMs > 0 ? config.probeTimeoutMs : 300
   }
 
   private isEnabled(): boolean {
@@ -309,7 +313,7 @@ export class TeamsXMemoryBridge {
     const now = Date.now()
     if (now < this.unreachableUntil) return undefined
 
-    const probeTimeout = Math.min(this.timeoutMs, 300)
+    const probeTimeout = Math.min(this.timeoutMs, this.probeTimeoutMs)
     for (const url of this.candidateUrls()) {
       try {
         const res = await fetch(`${url}/health`, {

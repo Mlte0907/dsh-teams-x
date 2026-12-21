@@ -210,6 +210,7 @@ declare module '@deepseek-ai/dsh-subagent' {
       prompt: import('@deepseek-ai/dsh-llm').ContentBlock[]
       parent: import('@deepseek-ai/dsh-agent').Agent
       agentOptions?: { provider: string; model: string }
+      agentPreset?: string
       maxDepth?: number
       signal: AbortSignal
       delivery?: string

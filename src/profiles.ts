@@ -15,7 +15,7 @@ export const MAX_PROFILE_TASKS = 32
 /** Protocol excerpt length in the usage / prompt listing. */
 export const PROFILE_PROTOCOL_PROMPT_LIMIT = 240
 
-const MEMBER_KEYS = ['name', 'role', 'context', 'provider', 'model', 'reasoning_effort', 'executionPrompt', 'fallback'] as const
+const MEMBER_KEYS = ['name', 'role', 'context', 'preset', 'provider', 'model', 'reasoning_effort', 'executionPrompt', 'fallback'] as const
 const TASK_KEYS = ['id', 'subject', 'description', 'assignee', 'dependencies'] as const
 const PROFILE_FLAG_DASH = '--profile'
 const PROFILE_FLAG_PLAIN = 'profile='
@@ -30,6 +30,7 @@ export interface TeamProfileMemberConfig {
   readonly name: string
   readonly role?: string
   readonly context?: 'fresh' | 'fork'
+  readonly preset?: string
   readonly provider?: string
   readonly model?: string
   readonly reasoning_effort?: string
@@ -63,6 +64,7 @@ export interface NormalizedProfileMember {
   readonly name: string
   readonly role?: string
   readonly context?: 'fresh' | 'fork'
+  readonly preset?: string
   readonly provider?: string
   readonly model?: string
   readonly reasoningEffort?: string
@@ -293,10 +295,21 @@ export function resolveTeamProfile(
       }
       context = raw['context'].trim() as 'fresh' | 'fork'
     }
+    let preset: string | undefined
+    if (raw['preset'] !== undefined) {
+      if (!nonemptyString(raw['preset'])) {
+        throw new Error(`profile "${profileName}" member "${name}" has invalid preset (expected non-empty string)`)
+      }
+      preset = raw['preset'].trim()
+      if (context === 'fork') {
+        throw new Error(`profile "${profileName}" member "${name}" cannot combine context="fork" with preset`)
+      }
+    }
     const member: NormalizedProfileMember = {
       name,
       ...(nonemptyString(raw['role']) ? { role: raw['role'].trim() } : {}),
       ...(context !== undefined ? { context } : {}),
+      ...(preset !== undefined ? { preset } : {}),
       ...(nonemptyString(raw['provider']) ? { provider: raw['provider'].trim() } : {}),
       ...(nonemptyString(raw['model']) ? { model: raw['model'].trim() } : {}),
       ...(nonemptyString(raw['reasoning_effort']) ? { reasoningEffort: raw['reasoning_effort'].trim() } : {}),

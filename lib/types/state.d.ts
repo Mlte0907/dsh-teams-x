@@ -21,6 +21,7 @@
  * Windows-tolerant retry.
  * @module dsh-teams-x/state
  */
+export { crossProcessLockEnabled, fileLockDir, withTeamLock } from './lock.ts';
 import { type TeamMember, type TeamMessage, type TeamOperationEntry, type TeamState, type TeamTask } from './types.ts';
 /** Mailbox key of the captain. */
 export declare const CAPTAIN_KEY = "captain";
@@ -69,14 +70,6 @@ export declare function readTeamOperations(stateRoot: string, teamId: string, li
  * without hand-reading team.json. Failures never affect the main flow.
  */
 export declare function appendTeamOperation(stateRoot: string, teamId: string, entry: Omit<TeamOperationEntry, 'ts'>): Promise<void>;
-/**
- * Whether cross-process file locking is enabled. On by default since v0.3:
- * concurrent dsh processes sharing one state root are a real scenario
- * (manual starts, multi-instance mishaps), and the lock's stale-reclaim
- * makes it safe. Opt out explicitly with DSH_TEAMSX_FILE_LOCK=0.
- */
-export declare function crossProcessLockEnabled(): boolean;
-export declare function withTeamLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
 /**
  * Fold a free-form name into a safe path/key segment. Unicode letters and
  * digits survive (CJK/Cyrillic stay distinct); everything else folds to `-`.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-teams-x",
-  "version": "2.0.0-alpha.3",
+  "version": "2.0.0-alpha.4",
   "description": "TeamsX for DeepSeek Harness: durable multi-agent teams (captain, members, dependency-aware tasks, mailboxes) with an all-SVG activity panel. Native to dsh 0.3.0-rc.2.",
   "type": "module",
   "main": "lib/index.js",
@@ -60,7 +60,7 @@
     "test:functional": "node --import ./scripts/register-host-resolver.mjs scripts/full-functional-test.mjs",
     "test:v2": "node --import ./scripts/register-host-resolver.mjs --test tests/*.test.mjs",
     "prepublishOnly": "npm run build && npm run verify:version && npm run smoke:client && node scripts/prepublish-guard.mjs",
-    "verify": "npm run typecheck && npm run build && npm run verify:version && npm run verify:flow && npm run verify:icons && npm run test:functional && npm run test:v2"
+    "verify": "npm run typecheck && npm run build && npm run verify:version && npm run verify:flow && npm run verify:icons && npm run smoke:client && npm run test:functional && npm run test:v2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.2.0",

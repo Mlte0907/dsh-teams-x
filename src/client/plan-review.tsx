@@ -21,8 +21,13 @@ export function PlanReviewBar({ team, t }: { team: TeamActivitySnapshot; t: Tran
     setError(undefined)
     try {
       await planAction(team.captainSessionId, team.teamId, action)
-      // No local state flip: the next poll reflects disk truth (phase flips to
+      // No local phase flip: the next poll reflects disk truth (phase flips to
       // running, or the team disappears into the archive) and unmounts us.
+      // `continue` does not change the phase, so the bar is never unmounted by
+      // polling and busy must be reset here or the buttons stay disabled.
+      // Keep `approve`/`discard` busy until polling unmounts us to avoid
+      // double-click 409s.
+      if (action === 'continue') setBusy(undefined)
     } catch (cause: unknown) {
       setError(cause instanceof Error ? cause.message : String(cause))
       setBusy(undefined)

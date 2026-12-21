@@ -5,6 +5,7 @@
  * Exits 0 when every check passes, 1 otherwise.
  */
 import { mkdtemp, rm, writeFile, mkdir, readFile, readdir } from 'node:fs/promises'
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -54,7 +55,10 @@ async function expectError(id, name, fn, substring) {
     check(id, name, false, 'no error thrown')
   } catch (error) {
     const message = String(error?.message ?? error)
-    const ok = substring === undefined || message.includes(substring)
+    // `substring` is either a literal that must be contained in the message
+    // or a RegExp the whole message is tested against.
+    const ok = substring === undefined
+      || (substring instanceof RegExp ? substring.test(message) : message.includes(substring))
     check(id, name, ok, ok ? message.slice(0, 170) : `expected "${substring}" in "${message.slice(0, 170)}"`)
   }
 }
@@ -770,6 +774,20 @@ try {
     ctxD3.ctx.subagents = {}
     check('G20', 'releaseActivations: 两者皆无 → unavailable',
       await compat.releaseActivations(ctxD3.ctx, makeAgent('p', WS), ['child-g20']) === 'unavailable')
+    // G21: 首个 dispose 抛错不得阻止其余成员释放，且最终仍抛出错误
+    const ctxD4 = makeMockCtx()
+    ctxD4.ctx.subagents = {}
+    let disposedG21Second = 0
+    compat.trackActivation('child-g21-a', async () => { throw new Error('dispose-boom') })
+    compat.trackActivation('child-g21-b', async () => { disposedG21Second += 1 })
+    let g21Threw = false
+    try {
+      await compat.releaseActivations(ctxD4.ctx, makeAgent('p', WS), ['child-g21-a', 'child-g21-b'])
+    } catch (err) {
+      g21Threw = err instanceof Error && err.message === 'dispose-boom'
+    }
+    check('G21', 'releaseActivations: 单个 dispose 抛错时仍释放其余句柄并透传错误',
+      g21Threw && disposedG21Second === 1)
   }
 
   // ══════════════════ I 安全性 ══════════════════
@@ -1255,13 +1273,106 @@ try {
       const cancelled = sched.cancelSupersededRepairSiblings(tasks, 'x')
       return cancelled.length === 1 && cancelled[0].id === 'a' && tasks[1].status === 'cancelled'
     })())
-    check('R7', '跨进程锁默认开启', state.crossProcessLockEnabled() === true)
+    // 使用隔离锁目录（DSH_TEAMSX_LOCK_DIR）在持锁期间读取条目数，
+    // 真实断言文件锁的生成 / 关闭 / 恢复，不触碰宿主共享 /tmp/dsh-teams-x-locks。
+    const LOCK_DIR = join(sandbox, 'locks-probe-r')
+    mkdirSync(LOCK_DIR, { recursive: true })
+    const prevLockDirR = process.env['DSH_TEAMSX_LOCK_DIR']
     const prevLock = process.env['DSH_TEAMSX_FILE_LOCK']
-    process.env['DSH_TEAMSX_FILE_LOCK'] = '0'
-    check('R8', 'DSH_TEAMSX_FILE_LOCK=0 可显式关闭', state.crossProcessLockEnabled() === false)
-    if (prevLock === undefined) delete process.env['DSH_TEAMSX_FILE_LOCK']
-    else process.env['DSH_TEAMSX_FILE_LOCK'] = prevLock
-    check('R9', '恢复环境后回默认开启', state.crossProcessLockEnabled() === true)
+    process.env['DSH_TEAMSX_LOCK_DIR'] = LOCK_DIR
+    try {
+      const before = readdirSync(LOCK_DIR).length
+      let during = -1
+      await state.withTeamLock('r7-probe', async () => { during = readdirSync(LOCK_DIR).length })
+      check('R7', '跨进程锁默认开启（持锁期间生成锁文件）', during === before + 1, `during=${during} before=${before}`)
+      process.env['DSH_TEAMSX_FILE_LOCK'] = '0'
+      const before2 = readdirSync(LOCK_DIR).length
+      let during2 = -1
+      await state.withTeamLock('r8-probe', async () => { during2 = readdirSync(LOCK_DIR).length })
+      check('R8', 'DSH_TEAMSX_FILE_LOCK=0 时不再生成锁文件', during2 === before2, `during=${during2} before=${before2}`)
+      delete process.env['DSH_TEAMSX_FILE_LOCK']
+      const before3 = readdirSync(LOCK_DIR).length
+      let during3 = -1
+      await state.withTeamLock('r9-probe', async () => { during3 = readdirSync(LOCK_DIR).length })
+      check('R9', '恢复环境后再次持锁重新生成锁文件', during3 === before3 + 1, `during=${during3} before=${before3}`)
+    } finally {
+      if (prevLock === undefined) delete process.env['DSH_TEAMSX_FILE_LOCK']
+      else process.env['DSH_TEAMSX_FILE_LOCK'] = prevLock
+      if (prevLockDirR === undefined) delete process.env['DSH_TEAMSX_LOCK_DIR']
+      else process.env['DSH_TEAMSX_LOCK_DIR'] = prevLockDirR
+    }
+  }
+
+  // ══════════════════ W 锁失败恢复 ══════════════════
+  group('W 锁失败恢复(withTeamLock 获取失败后不得永久挂起)')
+  {
+    const LOCK_DIR2 = join(sandbox, 'locks-probe-w')
+    const prevLockDirW = process.env['DSH_TEAMSX_LOCK_DIR']
+    process.env['DSH_TEAMSX_LOCK_DIR'] = LOCK_DIR2
+    try {
+      rmSync(LOCK_DIR2, { recursive: true, force: true })
+      writeFileSync(LOCK_DIR2, '')   // 把隔离锁目录变成文件，使 mkdir 立即失败
+      try {
+        let rejected = false
+        try {
+          // Race a timer so a regression that hangs the acquisition surfaces as a
+          // FAIL instead of blocking the whole suite forever.
+          const w1 = await Promise.race([
+            state.withTeamLock('w1-probe', async () => 'x').then(() => 'resolved', () => 'rejected'),
+            new Promise((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+          ])
+          rejected = w1 === 'rejected'
+        } catch { rejected = true }
+        check('W1', '锁获取失败时 withTeamLock 拒绝（不挂起）', rejected)
+      } finally {
+        rmSync(LOCK_DIR2, { force: true })
+        mkdirSync(LOCK_DIR2, { recursive: true })
+      }
+      const outcome = await Promise.race([
+        state.withTeamLock('w1-probe', async () => 'ok'),
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000)),
+      ])
+      check('W2', '锁失败恢复后同 key 可再次加锁（无死锁）', outcome === 'ok', String(outcome))
+    } finally {
+      if (prevLockDirW === undefined) delete process.env['DSH_TEAMSX_LOCK_DIR']
+      else process.env['DSH_TEAMSX_LOCK_DIR'] = prevLockDirW
+    }
+  }
+
+  // ══════════════════ X 模板图校验 ══════════════════
+  group('X 模板图校验(automatic 模板依赖环 / 无效 assignee)')
+  {
+    const wsX = join(sandbox, 'ws-profile-graph')
+    const cfgX = {
+      ...CONFIG, stateDir: '.teams-x-x',
+      profiles: {
+        cyclic: {
+          description: '含依赖环的模板',
+          members: [{ name: 'worker' }],
+          tasks: [
+            { id: 'a', subject: 'A', dependencies: ['b'] },
+            { id: 'b', subject: 'B', dependencies: ['a'] },
+          ],
+        },
+        ghost: {
+          description: 'assignee 指向不存在成员的模板',
+          members: [{ name: 'worker' }],
+          tasks: [{ id: 'g', subject: 'G', assignee: 'ghost', dependencies: [] }],
+        },
+      },
+    }
+    const mX = makeMockCtx()
+    toolsMod.registerTeamsXTools(mX.ctx, cfgX)
+    const capX = makeAgent('captain-X', wsX)
+    const xexec = { agent: capX, signal: SIGNAL() }
+
+    // 不传 approval: 'required' → 直接 running；图校验必须在落盘/派生之前拒绝。
+    await expectError('X1', 'automatic 模板含依赖环时创建被拒绝', () => toolOf(mX.registered, 'teamsx_create').execute(
+      { name: 'cyclic-team', description: 'profile=cyclic demo' }, xexec,
+    ), /cycle/)
+    await expectError('X2', 'automatic 模板 assignee 指向不存在成员时创建被拒绝', () => toolOf(mX.registered, 'teamsx_create').execute(
+      { name: 'ghost-team', description: 'profile=ghost demo' }, xexec,
+    ), /not an active member/)
   }
 
   // ══════════════════ S v0.4 内置模板/事件摘要/卡片折叠 ══════════════════

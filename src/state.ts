@@ -26,7 +26,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { appendFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { withTeamLock } from './lock.ts'
+export { crossProcessLockEnabled, fileLockDir, withTeamLock } from './lock.ts'
 import {
   TERMINAL_TASK_STATUSES,
   type TaskStatus,
@@ -144,9 +145,6 @@ export async function readTeamOperations(
   }
 }
 
-/** In-process per-team mutation queues (promise chains). */
-const locks = new Map<string, Promise<unknown>>()
-
 // ── structured operation log (operations.jsonl) ──
 
 /** Rotate the operation log after this size; one previous generation is kept. */
@@ -174,123 +172,6 @@ export async function appendTeamOperation(
     }
     await appendFile(file, line, 'utf8')
   } catch { /* observability must never break the mutation it observes */ }
-}
-
-// ── cross-process file lock (opt-in via DSH_TEAMSX_FILE_LOCK=1) ──
-
-/** Directory for lock files when cross-process locking is enabled. */
-const FILE_LOCK_DIR = join(tmpdir(), 'dsh-teams-x-locks')
-/** Give up acquiring a file lock after this total wait. */
-const FILE_LOCK_TIMEOUT_MS = 10_000
-/** Poll interval while waiting for a file lock to release. */
-const FILE_LOCK_RETRY_MS = 50
-/** A lock older than this is assumed stale (holder crashed) and reclaimed. */
-const FILE_LOCK_STALE_MS = 30_000
-/**
- * Whether cross-process file locking is enabled. On by default since v0.3:
- * concurrent dsh processes sharing one state root are a real scenario
- * (manual starts, multi-instance mishaps), and the lock's stale-reclaim
- * makes it safe. Opt out explicitly with DSH_TEAMSX_FILE_LOCK=0.
- */
-export function crossProcessLockEnabled(): boolean {
-  return process.env['DSH_TEAMSX_FILE_LOCK'] !== '0'
-}
-const FILE_LOCK_ENABLED = crossProcessLockEnabled()
-
-interface LockFileContent {
-  pid: number
-  createdAt: number
-}
-
-/**
- * Acquire a cross-process file lock via atomic `wx` creation. Stale locks
- * (holder crashed) are reclaimed after {@link FILE_LOCK_STALE_MS}. Returns
- * a release function that removes the lock file.
- */
-async function acquireFileLock(key: string): Promise<() => Promise<void>> {
-  await mkdir(FILE_LOCK_DIR, { recursive: true })
-  const lockPath = join(FILE_LOCK_DIR, `${keyDigest(key)}.lock`)
-  const deadline = Date.now() + FILE_LOCK_TIMEOUT_MS
-  for (;;) {
-    try {
-      const content: LockFileContent = { pid: process.pid, createdAt: Date.now() }
-      await writeFile(lockPath, JSON.stringify(content), { encoding: 'utf8', flag: 'wx' })
-      return async () => { await rm(lockPath, { force: true }).catch(() => undefined) }
-    } catch (error: unknown) {
-      if (!(error instanceof Error && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'EEXIST')) {
-        throw error
-      }
-      // Lock exists — check staleness and reclaim if the holder died.
-      try {
-        const raw = await readFile(lockPath, 'utf8')
-        const parsed = JSON.parse(raw) as LockFileContent
-        if (Date.now() - parsed.createdAt > FILE_LOCK_STALE_MS) {
-          await rm(lockPath, { force: true }).catch(() => undefined)
-          continue
-        }
-      } catch {
-        await rm(lockPath, { force: true }).catch(() => undefined)
-        continue
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out acquiring file lock for key: ${key}`)
-      }
-      await sleep(FILE_LOCK_RETRY_MS)
-    }
-  }
-}
-
-/**
- * Serialize mutations of one scope across the whole process. When
- * `DSH_TEAMSX_FILE_LOCK=1` is set, also holds a cross-process file lock so
- * concurrent processes sharing the same state root cannot corrupt each
- * other's read-modify-write cycles.
- * @param key - the mutation scope (team id, retired-members root, …).
- * @param fn - the mutation to run exclusively.
- * @returns the mutation's result.
- */
-/**
- * File locks currently held by this process. The in-process queue already
- * serializes same-key mutations, so one acquisition covers a whole queued
- * burst: the lock is handed to the next queued mutation instead of being
- * released and reacquired per call (a 500-mutation burst was paying one
- * full acquire/release round trip per call). Released as soon as no queued
- * successor remains.
- */
-const heldFileLocks = new Map<string, { release: () => Promise<void>; holders: number }>()
-
-export async function withTeamLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = locks.get(key) ?? Promise.resolve()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
-  const tail = previous.then(() => gate)
-  locks.set(key, tail)
-  await previous
-  let held = heldFileLocks.get(key)
-  if (FILE_LOCK_ENABLED && held === undefined) {
-    held = { release: await acquireFileLock(key), holders: 0 }
-    heldFileLocks.set(key, held)
-  }
-  if (held !== undefined) held.holders += 1
-  try {
-    return await fn()
-  } finally {
-    if (held !== undefined) {
-      held.holders -= 1
-      // Hand the lock to a queued successor instead of releasing it; release
-      // only when this was the last holder and nobody chained after us.
-      const successorChained = locks.get(key) !== tail
-      if (held.holders <= 0 && !successorChained) {
-        heldFileLocks.delete(key)
-        await held.release()
-      }
-    }
-    release()
-    // Delete the map entry when no later waiter chained onto this tail, so
-    // finished teams do not accumulate stale promise references.
-    if (locks.get(key) === tail) locks.delete(key)
-  }
 }
 
 /** Longest key emitted before truncating and appending a digest. */
@@ -496,6 +377,7 @@ function isTeamMember(value: unknown): value is TeamMember {
     && value['name'].trim() !== ''
     && isOptionalString(value['role'])
     && (value['context'] === undefined || value['context'] === 'fresh' || value['context'] === 'fork')
+    && isOptionalString(value['preset'])
     && isOptionalString(value['provider'])
     && isOptionalString(value['model'])
     && isOptionalString(value['reasoningEffort'])

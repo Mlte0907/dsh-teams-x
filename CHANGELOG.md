@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0-alpha.4 (2026-12-21)
+
+- 重构：跨进程文件锁与进程内串行队列抽离为独立模块 `src/lock.ts`，新增 `DSH_TEAMSX_LOCK_DIR` 动态目录覆写以隔离锁测试
+- 重构：从 `src/scheduler.ts` 抽离修复回路 `src/repair.ts` 与停滞检测 `src/stall.ts`；从 `src/tools/runtime.ts` 抽离纯校验与解析 `src/tools/validation.ts`（原文件保留 re-export 兼容）
+- 新增：成员与模板原生支持 `preset`（透传至 DSH `startActivation({ agentPreset })`），可按角色绑定 `agentx-worker` / `agentx-research` 等预设；禁止与 `context="fork"` 混用
+- 修复：跨进程锁获取失败后同团队锁永久挂起（lock.ts withTeamLock）
+- 修复：agent/created 监听器遇损坏 team.json 或成员组合/模型选择安装异常时不再向宿主事件链抛错
+- 修复：delete/removeMember/approve/addMember 失败回滚路径释放子代理 activation；compat.releaseActivations 单句柄 dispose 抛错不再泄漏其余句柄；whenIdle 增加 10s 超时
+- 修复：automatic 模板含依赖环/无效 assignee 不再被接受
+- 修复：halt/member-pause/plan 路由请求体 1MB 上限（413 + pause + connection: close，避免 TCP RST）；state 路由异常返回 500
+- 修复：计划审批栏仅 continue 后复位 busy（避免 approve/discard 双击触发 409）；计划编辑器新增行勾选移除不再提交 add_task
+- 测试：M3-1 注入超时消除偶发失败；R7–R9 与 W1–W2 使用隔离锁目录（不再触碰宿主共享锁目录）；新增 releaseActivations 容错（G21）、锁恢复、模板环与路由 413/500 用例
+- 流程：verify 链加入 smoke:client；CI 改用 scripts/build.mjs、pnpm test:functional 并运行 test:v2
+
 ## 0.11.6 (2026-12-15)
 
 - **对齐 DeepSeek Harness 0.3.0-rc.2（运行中的宿主：`@deepseek-ai/dsh-desktop-runtime` 0.3.0-rc.2，app.asar build `841f76d3c51966375ebed9b25512ebce4ac02079`）。** 上一版面向 0.2.1-alpha.2；0.3.0 系列重做了子代理激活契约与客户端信任门。差异逐条对照 npm 上 0.2.1-alpha.2 与 0.3.0-rc.2 的包源码/类型得到，未依赖推测。

@@ -58,6 +58,23 @@ import {
   type RepairLoopConfig,
 } from '../scheduler.ts'
 import {
+  parseAcceptanceResults,
+  parseCommandResults,
+  parseFindings,
+  stagedPlanDiscardContext,
+  stagedPlanFeedbackContext,
+  validateStagedGraph,
+} from './validation.ts'
+export {
+  MAX_STAGED_PLAN_MUTATIONS,
+  parseAcceptanceResults,
+  parseCommandResults,
+  parseFindings,
+  parseStagedPlanMutations,
+  stagedPlanDiscardContext,
+  stagedPlanFeedbackContext,
+} from './validation.ts'
+import {
   deliverToMember,
   installMemberSelectionRuntime,
   installRetiredMemberGuard,
@@ -111,75 +128,6 @@ export interface ToolsConfig {
 }
 
 export type { StagedPlanMutation } from '../snapshot-types.ts'
-
-/** Hard cap on one browser edit batch. */
-export const MAX_STAGED_PLAN_MUTATIONS = 64
-
-/** Strict runtime validation for browser-supplied staged-plan mutations. */
-export function parseStagedPlanMutations(input: unknown): StagedPlanMutation[] {
-  if (!Array.isArray(input) || input.length === 0) {
-    throw new Error('at least one staged plan operation is required')
-  }
-  if (input.length > MAX_STAGED_PLAN_MUTATIONS) {
-    throw new Error(`too many staged plan operations in one batch (limit ${MAX_STAGED_PLAN_MUTATIONS})`)
-  }
-  const nonEmpty = (value: unknown, label: string, index: number): string => {
-    if (typeof value !== 'string' || value.trim() === '') {
-      throw new Error(`mutation ${index}: "${label}" must be a non-empty string`)
-    }
-    return value
-  }
-  const optionalStringOrNull = (value: unknown): string | null | undefined => (
-    value === null ? null : typeof value === 'string' && value.trim() !== '' ? value : undefined
-  )
-  const dependencies = (value: unknown, index: number): string[] => {
-    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
-      throw new Error(`mutation ${index}: "dependencies" must be an array of strings`)
-    }
-    return value as string[]
-  }
-  return input.map((raw, index) => {
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-      throw new Error(`mutation ${index} is not an object`)
-    }
-    const mutation = raw as Record<string, unknown>
-    switch (mutation['action']) {
-      case 'update_member':
-        return {
-          action: 'update_member' as const,
-          memberName: nonEmpty(mutation['memberName'], 'memberName', index),
-          provider: nonEmpty(mutation['provider'], 'provider', index),
-          model: nonEmpty(mutation['model'], 'model', index),
-          role: optionalStringOrNull(mutation['role']),
-          reasoningEffort: optionalStringOrNull(mutation['reasoningEffort']),
-          executionPrompt: optionalStringOrNull(mutation['executionPrompt']),
-        }
-      case 'update_task':
-        return {
-          action: 'update_task' as const,
-          taskId: nonEmpty(mutation['taskId'], 'taskId', index),
-          subject: nonEmpty(mutation['subject'], 'subject', index),
-          description: optionalStringOrNull(mutation['description']),
-          assignee: optionalStringOrNull(mutation['assignee']),
-          dependencies: dependencies(mutation['dependencies'], index),
-        }
-      case 'add_task':
-        return {
-          action: 'add_task' as const,
-          subject: nonEmpty(mutation['subject'], 'subject', index),
-          description: optionalStringOrNull(mutation['description']),
-          assignee: optionalStringOrNull(mutation['assignee']),
-          dependencies: dependencies(mutation['dependencies'], index),
-        }
-      case 'remove_task':
-        return { action: 'remove_task' as const, taskId: nonEmpty(mutation['taskId'], 'taskId', index) }
-      case 'remove_member':
-        return { action: 'remove_member' as const, memberName: nonEmpty(mutation['memberName'], 'memberName', index) }
-      default:
-        throw new Error(`mutation ${index} has unknown action ${JSON.stringify(mutation['action'])}`)
-    }
-  })
-}
 
 export interface ApproveOptions {
   readonly via?: 'tool' | 'web'
@@ -317,36 +265,6 @@ function trimmedOptional(value: string | null | undefined): string | undefined {
   return trimmed === undefined || trimmed === '' ? undefined : trimmed
 }
 
-function validateStagedGraph(team: TeamState, requireRunnable: boolean): void {
-  const members = team.members.filter((member) => member.status !== 'removed')
-  if (requireRunnable && members.length === 0) throw new Error('add at least one member before approving the plan')
-  if (requireRunnable && team.tasks.length === 0) throw new Error('add at least one task before approving the plan')
-  const memberNames = new Set(members.map((member) => member.name))
-  const taskIds = new Set(team.tasks.map((task) => task.id))
-  for (const task of team.tasks) {
-    if (task.subject.trim() === '') throw new Error(`task "${task.id}" must have a subject`)
-    if (task.assignee !== undefined && task.assignee !== CAPTAIN_KEY && !memberNames.has(task.assignee)) {
-      throw new Error(`task "${task.id}" assignee "${task.assignee}" is not an active member`)
-    }
-    for (const dependency of task.dependencies) {
-      if (dependency === task.id) throw new Error(`task "${task.id}" cannot depend on itself`)
-      if (!taskIds.has(dependency)) throw new Error(`task "${task.id}" depends on unknown task "${dependency}"`)
-    }
-  }
-  const visiting = new Set<string>()
-  const visited = new Set<string>()
-  const byId = new Map(team.tasks.map((task) => [task.id, task]))
-  const visit = (taskId: string): void => {
-    if (visiting.has(taskId)) throw new Error(`task dependency graph contains a cycle at "${taskId}"`)
-    if (visited.has(taskId)) return
-    visiting.add(taskId)
-    for (const dependency of byId.get(taskId)?.dependencies ?? []) visit(dependency)
-    visiting.delete(taskId)
-    visited.add(taskId)
-  }
-  for (const task of team.tasks) visit(task.id)
-}
-
 function memberOpenTask(team: TeamState, memberName: string, exceptTaskId?: string): TeamTask | undefined {
   return team.tasks.find((task) => task.id !== exceptTaskId
     && task.assignee === memberName
@@ -359,19 +277,29 @@ function captainOpenTask(team: TeamState, exceptTaskId?: string): TeamTask | und
     && !TERMINAL_TASK_STATUSES.includes(task.status))
 }
 
-async function waitForMemberIdle(ctx: Context, member: TeamMember, signal: AbortSignal): Promise<void> {
-  if (member.id === '') return
+/**
+ * Upper bound on how long a quiesced member may take to report idle. A member
+ * stuck in a provider call must not block team delete / member removal
+ * forever; the caller logs and continues when this elapses.
+ */
+const MEMBER_QUIESCE_TIMEOUT_MS = 10_000
+
+async function waitForMemberIdle(ctx: Context, member: TeamMember, signal: AbortSignal): Promise<'idle' | 'timeout'> {
+  if (member.id === '') return 'idle'
   const live = ctx.agents.get(member.id as SessionId)
-  if (live === undefined) return
+  if (live === undefined) return 'idle'
   if (signal.aborted) throw signal.reason
   let onAbort!: () => void
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(signal.reason ?? new Error('task reassignment was cancelled'))
     signal.addEventListener('abort', onAbort, { once: true })
   })
+  let timer: NodeJS.Timeout | undefined
+  const timedOut = new Promise<'timeout'>((resolve) => { timer = setTimeout(() => resolve('timeout'), MEMBER_QUIESCE_TIMEOUT_MS) })
   try {
-    await Promise.race([live.whenIdle(), aborted])
+    return await Promise.race([live.whenIdle().then(() => 'idle' as const), aborted, timedOut])
   } finally {
+    if (timer !== undefined) clearTimeout(timer)
     signal.removeEventListener('abort', onAbort)
   }
 }
@@ -454,96 +382,6 @@ export async function haltTeamWork(input: {
   }
 }
 
-export function stagedPlanDiscardContext(teamName: string): string {
-  return [
-    `The user discarded the staged TeamsX plan "${teamName}" from the pre-run review surface.`,
-    'That decision is final for this draft: it has been archived, no members were created, and no tasks may run.',
-    'Do not call teamsx_team (action="create" or "approve") or recreate a replacement team merely because the old team is no longer active.',
-    'Wait for a later explicit user request. If the next user message is unrelated to TeamsX, answer it normally and do not start a team.',
-  ].join('\n')
-}
-
-export function stagedPlanFeedbackContext(teamName: string): string {
-  return [
-    `The user selected "return to chat and revise" for the staged TeamsX plan "${teamName}".`,
-    'The existing staged plan is still the only draft. Do not create a replacement team, approve it, spawn members, or start work in this turn.',
-    'Ask the user one concise question about what should change, then stop and wait for their answer.',
-    'After the user answers, revise this same staged roster and DAG with one atomic teamsx_plan(action="edit_batch") call, summarize the revision, and wait for review again.',
-  ].join('\n')
-}
-
-export function parseFindings(value: unknown): ReviewFinding[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('findings must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`findings[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['id'] !== 'string' || raw['id'].trim() === '') throw new Error(`findings[${index}].id is required`)
-    if (raw['severity'] !== 'low' && raw['severity'] !== 'medium' && raw['severity'] !== 'high' && raw['severity'] !== 'blocker') {
-      throw new Error(`findings[${index}].severity is invalid`)
-    }
-    if (typeof raw['problem'] !== 'string' || raw['problem'].trim() === '') throw new Error(`findings[${index}].problem is required`)
-    if (typeof raw['requiredFix'] !== 'string' || raw['requiredFix'].trim() === '') throw new Error(`findings[${index}].requiredFix is required`)
-    return {
-      id: raw['id'].trim(),
-      severity: raw['severity'],
-      problem: raw['problem'],
-      requiredFix: raw['requiredFix'],
-      ...typeof raw['file'] === 'string' && raw['file'].trim() !== '' ? { file: raw['file'] } : {},
-      ...typeof raw['line'] === 'number' ? { line: raw['line'] } : {},
-      ...typeof raw['resolved'] === 'boolean' ? { resolved: raw['resolved'] } : {},
-      ...typeof raw['actionable'] === 'boolean' ? { actionable: raw['actionable'] } : {},
-    }
-  })
-}
-
-export function parseAcceptanceResults(value: unknown): AcceptanceResult[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('acceptanceResults must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`acceptanceResults[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['criterion'] !== 'string' || raw['criterion'].trim() === '') {
-      throw new Error(`acceptanceResults[${index}].criterion is required`)
-    }
-    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
-      throw new Error(`acceptanceResults[${index}].status must be "passed" or "failed"`)
-    }
-    return {
-      criterion: raw['criterion'],
-      status: raw['status'],
-      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
-    }
-  })
-}
-
-export function parseCommandResults(value: unknown): CommandResult[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value)) throw new Error('commandsRun must be an array')
-  return value.map((item, index) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      throw new Error(`commandsRun[${index}] must be an object`)
-    }
-    const raw = item as Record<string, unknown>
-    if (typeof raw['command'] !== 'string' || raw['command'].trim() === '') {
-      throw new Error(`commandsRun[${index}].command is required`)
-    }
-    if (raw['status'] !== 'passed' && raw['status'] !== 'failed') {
-      throw new Error(`commandsRun[${index}].status must be "passed" or "failed"`)
-    }
-    return {
-      command: raw['command'],
-      status: raw['status'],
-      ...typeof raw['exitCode'] === 'number' ? { exitCode: raw['exitCode'] } : {},
-      ...typeof raw['evidence'] === 'string' && raw['evidence'].trim() !== '' ? { evidence: raw['evidence'] } : {},
-    }
-  })
-}
-
 export interface CreateTeamArgs {
   name: string
   description?: string
@@ -555,6 +393,7 @@ export interface AddMemberArgs {
   name: string
   role?: string
   context?: MemberContextMode
+  preset?: string
   provider?: string
   model?: string
   reasoning_effort?: string
@@ -824,6 +663,10 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
         for (const member of spawned) {
           if (member.id !== '') interruptMember(ctx, captain, member.id)
         }
+        const spawnedIds = spawned.map((member) => member.id).filter((id) => id !== '') as SessionId[]
+        await releaseActivations(ctx, captain, spawnedIds).catch((releaseError: unknown) => {
+          ctx.logger.warn(`teams-x: failed to release member activations after approval failure: ${String(releaseError)}`)
+        })
         throw error
       }
     })
@@ -950,6 +793,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
             name: m.name,
             role: m.role,
             ...(m.context !== undefined ? { context: m.context } : {}),
+            ...(m.preset !== undefined ? { preset: m.preset } : {}),
             provider: m.provider,
             model: m.model,
             reasoningEffort: m.reasoningEffort,
@@ -981,6 +825,10 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
             taskSeq,
             ...staged ? { phase: 'staged' as const, planReviewState: 'awaiting_review' as const } : {},
           }
+          // Reject template-borne dependency cycles / unknown assignees before
+          // anything is persisted. requireRunnable=false: a captain planning
+          // from scratch legitimately starts with zero tasks.
+          validateStagedGraph(state, false)
           await createTeamDir(stateRoot, state)
           await appendTeamOperation(stateRoot, state.id, {
             actor: 'captain',
@@ -1108,10 +956,16 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
         if (member.id === '') continue
         interruptMember(ctx, captain, member.id)
       }
+      const liveIds = members.map((member) => member.id).filter((id) => id !== '') as SessionId[]
+      await releaseActivations(ctx, captain, liveIds).catch((error: unknown) => {
+        ctx.logger.warn(`teams-x: failed to release member activations during team delete: ${String(error)}`)
+      })
       const quiescence = await Promise.allSettled(members.map((member) => waitForMemberIdle(ctx, member, runSignal)))
-      for (const result of quiescence) {
+      for (const [index, result] of quiescence.entries()) {
         if (result.status === 'rejected') {
           ctx.logger.warn(`teams-x: member did not quiesce cleanly before team archive: ${String(result.reason)}`)
+        } else if (result.value === 'timeout') {
+          ctx.logger.warn(`teams-x: member "${members[index]?.id}" did not go idle within ${MEMBER_QUIESCE_TIMEOUT_MS}ms; continuing`)
         }
       }
       const preArchiveSnapshot = await readTeam(stateRoot, team.id)
@@ -1153,6 +1007,10 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
       if (args.context !== undefined && args.context !== 'fresh' && args.context !== 'fork') {
         throw new Error(`member context "${String(args.context)}" is invalid (expected "fresh" or "fork")`)
       }
+      const preset = trimmedOptional(args.preset)
+      if (preset !== undefined && args.context === 'fork') {
+        throw new Error('member preset cannot be combined with context="fork" (host fork provider inherits parent preset)')
+      }
       const created = await withTeamLock(teamLockKey(stateRoot, team.id), async () => {
         const fresh = await requireFreshCaptainTeam(stateRoot, team.id, captain.id)
         const memberName = args.name.trim()
@@ -1179,6 +1037,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           name: memberName,
           role: args.role,
           ...(args.context !== undefined ? { context: args.context } : {}),
+          ...(preset !== undefined ? { preset } : {}),
           provider: selection.provider,
           model: selection.model,
           reasoningEffort: selection.reasoningEffort,
@@ -1208,6 +1067,9 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           if (member.id !== '') {
             await recordRetiredMemberIds(stateRoot, [member.id]).catch(() => undefined)
             interruptMember(ctx, captain, member.id)
+            await releaseActivations(ctx, captain, [member.id as SessionId]).catch((releaseError: unknown) => {
+              ctx.logger.warn(`teams-x: failed to release activation for failed addMember: ${String(releaseError)}`)
+            })
           }
           throw error
         }
@@ -1231,6 +1093,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           model: selection.model,
           ...selection.reasoningEffort === undefined ? {} : { reasoning_effort: selection.reasoningEffort },
           ...member.context === undefined ? {} : { context: member.context },
+          ...member.preset === undefined ? {} : { preset: member.preset },
           status: member.status,
           phase: fresh.phase ?? 'running',
         }
@@ -1272,7 +1135,11 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
       if (revoked.member.id !== '') {
         await recordRetiredMemberIds(stateRoot, [revoked.member.id])
         interruptMember(ctx, captain, revoked.member.id)
-        await waitForMemberIdle(ctx, revoked.member, runSignal)
+        await releaseActivations(ctx, captain, [revoked.member.id]).catch((error: unknown) => ctx.logger.warn(`teams-x: failed to release activation for removed member: ${String(error)}`))
+        const idle = await waitForMemberIdle(ctx, revoked.member, runSignal)
+        if (idle === 'timeout') {
+          ctx.logger.warn(`teams-x: member "${revoked.member.id}" did not go idle within ${MEMBER_QUIESCE_TIMEOUT_MS}ms; continuing`)
+        }
       }
       await scheduler.kickTeam(workspace, team.id, captain)
       return {
@@ -1486,7 +1353,10 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
       if (revoked.previousMember !== undefined) {
         interruptMember(ctx, captain, revoked.previousMember.id)
         try {
-          await waitForMemberIdle(ctx, revoked.previousMember, runSignal)
+          const idle = await waitForMemberIdle(ctx, revoked.previousMember, runSignal)
+          if (idle === 'timeout') {
+            ctx.logger.warn(`teams-x: member "${revoked.previousMember.id}" did not go idle within ${MEMBER_QUIESCE_TIMEOUT_MS}ms; continuing`)
+          }
         } catch (error: unknown) {
           quiescenceError = error
         }

@@ -365,7 +365,15 @@ export function installMemberSelectionRuntime(
     const key = pendingSelectionKey(parentSessionId, descriptor.label)
     // One durable read serves both paths: cold resume restores the route from
     // it, and the member's persona is rebuilt from it below.
-    const team = readTeamSync(stateRoot, teamId)
+    let team: TeamState | undefined
+    try {
+      team = readTeamSync(stateRoot, teamId)
+    } catch (error: unknown) {
+      // Never throw from an event listener: a corrupted team.json must not
+      // take down the session start that every other listener depends on.
+      ctx.logger.warn(`teams-x: skipping member runtime for "${teamId}/${memberName}": ${String(error)}`)
+      return undefined
+    }
     if (team === undefined || team.captainSessionId !== parentSessionId) return undefined
     const durableMember = team.members.find((member) => member.name === memberName)
     let selection = pending.get(key)
@@ -381,7 +389,12 @@ export function installMemberSelectionRuntime(
         return undefined
       }
     }
-    applyMemberComposition(childCtx, team, memberName, stateDir, executionPrompt, options?.denyMemberWrite ?? true)
+    try {
+      applyMemberComposition(childCtx, team, memberName, stateDir, executionPrompt, options?.denyMemberWrite ?? true)
+    } catch (error: unknown) {
+      ctx.logger.warn(`teams-x: failed to apply member composition for "${teamId}/${memberName}": ${String(error)}`)
+      return undefined
+    }
 
     let lastFailedTurn: number | undefined
     // The final-error event precedes driver quiescence; observe the real
@@ -429,7 +442,12 @@ export function installMemberSelectionRuntime(
       installed.set(child.id, disposeFailure)
       return undefined
     }
-    const disposeSelection = installModelSelection(childCtx)
+    let disposeSelection: () => void = () => {}
+    try {
+      disposeSelection = installModelSelection(childCtx)
+    } catch (error: unknown) {
+      ctx.logger.warn(`teams-x: could not install model selection for member "${memberName}": ${String(error)}`)
+    }
     // 0.3.0-rc.2 records the route on the Session instead of routing through a
     // mutable selection ref. Recording it here — inside the creation window —
     // makes the first prepared step use exactly what spawn admitted.
@@ -757,6 +775,7 @@ export async function spawnMember(
         provider: llmSelection.provider,
         model: llmSelection.model,
       },
+      ...(member.preset !== undefined && providerName !== 'fork' ? { agentPreset: member.preset } : {}),
       ...config.maxDepth !== undefined ? { maxDepth: config.maxDepth } : {},
       signal,
       // Members report through the mailbox and steering; parent delivery keeps

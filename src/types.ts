@@ -165,6 +165,8 @@ export interface TeamMember {
   role?: string
   /** Context initialization mode when spawned (`fresh` default, or `fork` from captain). */
   context?: MemberContextMode
+  /** Optional DSH Agent Preset id mounted for fresh members (e.g. `agentx-worker`, `agentx-research`). */
+  preset?: string
   /** Resolved LLM provider/model/effort route captured when this member was created. */
   provider?: string
   model?: string

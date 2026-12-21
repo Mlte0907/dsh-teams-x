@@ -20,6 +20,8 @@ export interface MemoryBridgeConfig {
     memoryxHome?: string;
     /** Per-request timeout in ms (default `1500`). */
     timeoutMs?: number;
+    /** Health-probe timeout in ms, capped by timeoutMs (default `300`). */
+    probeTimeoutMs?: number;
     /** Auto-recall project context on `teamsx_team(action="create")` (default `true`). */
     autoRecallOnCreate?: boolean;
     /** Auto-promote curated summary & pitfalls on `teamsx_team(action="delete")` (default `true`). */
@@ -70,6 +72,7 @@ export declare class TeamsXMemoryBridge {
     private readonly explicitBaseUrl;
     private readonly memoryxHome;
     private readonly timeoutMs;
+    private readonly probeTimeoutMs;
     private unreachableUntil;
     constructor(config?: MemoryBridgeConfig, logger?: MemoryBridgeLogger);
     private isEnabled;

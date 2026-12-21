@@ -7,8 +7,9 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type RepairLoopConfig } from '../scheduler.ts';
+export { MAX_STAGED_PLAN_MUTATIONS, parseAcceptanceResults, parseCommandResults, parseFindings, parseStagedPlanMutations, stagedPlanDiscardContext, stagedPlanFeedbackContext, } from './validation.ts';
 import type { StagedPlanMutation } from '../snapshot-types.ts';
-import { type AcceptanceResult, type CommandResult, type MemberContextMode, type ReviewFinding, type ReviewVerdict, type TaskKind, type TaskStatus, type TeamMember, type TeamMemoryHint, type TeamState, type TeamTask } from '../types.ts';
+import { type MemberContextMode, type ReviewVerdict, type TaskKind, type TaskStatus, type TeamMember, type TeamMemoryHint, type TeamState, type TeamTask } from '../types.ts';
 import { type MemoryBridgeConfig, type PromotedMemoryRef } from '../memory-bridge.ts';
 import { type TeamProfileConfig } from '../profiles.ts';
 /** Resolved plugin config consumed by the tools. */
@@ -28,10 +29,6 @@ export interface ToolsConfig {
     memoryBridge?: MemoryBridgeConfig;
 }
 export type { StagedPlanMutation } from '../snapshot-types.ts';
-/** Hard cap on one browser edit batch. */
-export declare const MAX_STAGED_PLAN_MUTATIONS = 64;
-/** Strict runtime validation for browser-supplied staged-plan mutations. */
-export declare function parseStagedPlanMutations(input: unknown): StagedPlanMutation[];
 export interface ApproveOptions {
     readonly via?: 'tool' | 'web';
     readonly confirmation?: string;
@@ -79,11 +76,6 @@ export declare function haltTeamWork(input: {
     cancelledTasks: number;
     alreadyHalted: boolean;
 }>;
-export declare function stagedPlanDiscardContext(teamName: string): string;
-export declare function stagedPlanFeedbackContext(teamName: string): string;
-export declare function parseFindings(value: unknown): ReviewFinding[] | undefined;
-export declare function parseAcceptanceResults(value: unknown): AcceptanceResult[] | undefined;
-export declare function parseCommandResults(value: unknown): CommandResult[] | undefined;
 export interface CreateTeamArgs {
     name: string;
     description?: string;
@@ -94,6 +86,7 @@ export interface AddMemberArgs {
     name: string;
     role?: string;
     context?: MemberContextMode;
+    preset?: string;
     provider?: string;
     model?: string;
     reasoning_effort?: string;

@@ -193,7 +193,7 @@ test('M3-1: pre-plan auto-recall persists memoryHints, appends memory-recalled o
       stateDir: '.teams-x',
       memberProvider: 'mock-spawn',
       maxMembers: 6,
-      memoryBridge: { enabled: true, baseUrl: mock.baseUrl },
+      memoryBridge: { enabled: true, baseUrl: mock.baseUrl, timeoutMs: 10_000, probeTimeoutMs: 5_000 },
     })
     const cap = h.makeAgent('cap-r', ws)
     h.agents.set('cap-r', cap)
@@ -298,7 +298,7 @@ test('M3-3: deleting an executed team promotes decisions summary and pitfall fro
       stateDir: '.teams-x',
       memberProvider: 'mock-spawn',
       maxMembers: 6,
-      memoryBridge: { enabled: true, baseUrl: mock.baseUrl },
+      memoryBridge: { enabled: true, baseUrl: mock.baseUrl, timeoutMs: 10_000, probeTimeoutMs: 5_000 },
     })
     const cap = h.makeAgent('cap-p', ws)
     h.agents.set('cap-p', cap)
@@ -438,7 +438,7 @@ test('M3-4: staged or trivial teams never promote noise to MemoryX', async () =>
       stateDir: '.teams-x',
       memberProvider: 'mock-spawn',
       maxMembers: 6,
-      memoryBridge: { enabled: true, baseUrl: mock.baseUrl },
+      memoryBridge: { enabled: true, baseUrl: mock.baseUrl, timeoutMs: 10_000, probeTimeoutMs: 5_000 },
     })
     const cap = h.makeAgent('cap-skip', ws)
     h.agents.set('cap-skip', cap)
@@ -545,7 +545,7 @@ test('M3-6: review failure derives executable repair task with full contract, un
       stateDir: '.teams-x',
       memberProvider: 'mock-spawn',
       maxMembers: 6,
-      memoryBridge: { enabled: true, baseUrl: mock.baseUrl },
+      memoryBridge: { enabled: true, baseUrl: mock.baseUrl, timeoutMs: 10_000, probeTimeoutMs: 5_000 },
     })
     const cap = h.makeAgent('cap-repair', ws)
     h.agents.set('cap-repair', cap)

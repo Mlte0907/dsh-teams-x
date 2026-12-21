@@ -26,6 +26,10 @@ export function registerPlanTool(ops: TeamsXOperations): void {
         enum: ['fresh', 'fork'],
         description: 'Member context mode for add_member: "fresh" (default clean session) or "fork" (inherits captain context).',
       },
+      preset: {
+        type: 'string',
+        description: 'Optional DSH Agent Preset id for add_member (e.g. "agentx-worker", "agentx-research"). Only valid when context is "fresh" (cannot combine with context="fork").',
+      },
       provider: { type: 'string', description: 'Optional LLM provider route for add_member (requires model).' },
       model: { type: 'string', description: 'Optional model override for add_member.' },
       reasoning_effort: { type: 'string', description: 'Optional reasoning effort override for add_member, or "default".' },
@@ -109,6 +113,7 @@ export function registerPlanTool(ops: TeamsXOperations): void {
             name: args.name ?? '',
             role: args.role,
             context: args.context,
+            preset: args.preset,
             provider: args.provider,
             model: args.model,
             reasoning_effort: args.reasoning_effort,

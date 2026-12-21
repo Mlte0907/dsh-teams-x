@@ -156,6 +156,8 @@ export async function releaseActivations(
   childIds: readonly SessionId[],
 ): Promise<'drained' | 'unavailable'> {
   const unhandled: SessionId[] = []
+  let firstError: unknown = undefined
+  let hasError = false
   for (const childId of childIds) {
     const dispose = activationHandles.get(childId)
     if (dispose === undefined) {
@@ -163,21 +165,41 @@ export async function releaseActivations(
       continue
     }
     activationHandles.delete(childId)
-    await dispose()
+    try {
+      await dispose()
+    } catch (error: unknown) {
+      if (!hasError) {
+        firstError = error
+        hasError = true
+      }
+    }
   }
-  if (unhandled.length === 0) return 'drained'
+  if (unhandled.length === 0) {
+    if (hasError) throw firstError
+    return 'drained'
+  }
 
   const runtime = ctx.subagents as typeof ctx.subagents & {
     drainChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
     drainContinuableChildren?: (parent: Agent, childIds: readonly SessionId[]) => Promise<void>
   }
-  if (typeof runtime.drainChildren === 'function') {
-    await runtime.drainChildren(captain, unhandled)
+  try {
+    if (typeof runtime.drainChildren === 'function') {
+      await runtime.drainChildren(captain, unhandled)
+      if (hasError) throw firstError
+      return 'drained'
+    }
+    if (typeof runtime.drainContinuableChildren !== 'function') {
+      if (hasError) throw firstError
+      return 'unavailable'
+    }
+    await runtime.drainContinuableChildren(captain, unhandled)
+    if (hasError) throw firstError
     return 'drained'
+  } catch (error: unknown) {
+    if (hasError) throw firstError
+    throw error
   }
-  if (typeof runtime.drainContinuableChildren !== 'function') return 'unavailable'
-  await runtime.drainContinuableChildren(captain, unhandled)
-  return 'drained'
 }
 
 /** Cumulative per-session token usage projected by @deepseek-ai/dsh-token-meter. */

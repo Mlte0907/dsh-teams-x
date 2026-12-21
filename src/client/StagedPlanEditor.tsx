@@ -118,6 +118,9 @@ export function StagedPlanEditor({ team, t, onSaved }: {
     }
     for (const draft of tasks) {
       if (draft.isNew) {
+        // A brand-new row the user removed was never persisted, so there is
+        // nothing to add; submitting it would resurrect the deleted task.
+        if (draft.remove) continue
         if (draft.subject.trim() === '' && draft.assignee.trim() === '' && draft.deps.trim() === '') continue
         if (draft.subject.trim() === '') {
           setError(t('editor.subjectRequired'))

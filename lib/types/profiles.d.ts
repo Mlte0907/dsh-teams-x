@@ -22,6 +22,7 @@ export interface TeamProfileMemberConfig {
     readonly name: string;
     readonly role?: string;
     readonly context?: 'fresh' | 'fork';
+    readonly preset?: string;
     readonly provider?: string;
     readonly model?: string;
     readonly reasoning_effort?: string;
@@ -52,6 +53,7 @@ export interface NormalizedProfileMember {
     readonly name: string;
     readonly role?: string;
     readonly context?: 'fresh' | 'fork';
+    readonly preset?: string;
     readonly provider?: string;
     readonly model?: string;
     readonly reasoningEffort?: string;
