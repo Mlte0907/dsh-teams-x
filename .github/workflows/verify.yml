@@ -52,27 +52,45 @@ jobs:
             const harness = path.join(root, "deepseek-harness");
             const dest = path.join(root, ".ci-host-node-modules", "@deepseek-ai");
             fs.mkdirSync(dest, { recursive: true });
+            const isDir = (p) => {
+              try { return fs.statSync(p).isDirectory(); } catch { return false; }
+            };
             const linkPkg = (dir) => {
-              const pkgFile = path.join(dir, "package.json");
-              if (!fs.existsSync(pkgFile)) return;
-              const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
-              if (typeof pkg.name !== "string" || !pkg.name.startsWith("@deepseek-ai/")) return;
-              const target = path.join(dest, pkg.name.slice("@deepseek-ai/".length));
-              if (!fs.existsSync(target)) fs.symlinkSync(dir, target);
+              try {
+                const pkgFile = path.join(dir, "package.json");
+                if (!fs.existsSync(pkgFile)) return;
+                const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
+                if (typeof pkg.name !== "string" || !pkg.name.startsWith("@deepseek-ai/")) return;
+                const target = path.join(dest, pkg.name.slice("@deepseek-ai/".length));
+                if (!fs.existsSync(target)) fs.symlinkSync(dir, target);
+              } catch {}
             };
             const walk = (dir, depth) => {
-              if (depth > 4 || !fs.existsSync(dir)) return;
+              if (depth > 4 || !isDir(dir)) return;
               linkPkg(dir);
-              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              let entries = [];
+              try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+              for (const entry of entries) {
                 if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
-                if (entry.isDirectory() || entry.isSymbolicLink()) walk(path.join(dir, entry.name), depth + 1);
+                const full = path.join(dir, entry.name);
+                if (isDir(full)) walk(full, depth + 1);
               }
             };
             walk(path.join(harness, "packages"), 0);
             const scopeDir = path.join(harness, "node_modules", "@deepseek-ai");
-            if (fs.existsSync(scopeDir)) {
+            if (isDir(scopeDir)) {
               for (const entry of fs.readdirSync(scopeDir)) {
                 linkPkg(path.join(scopeDir, entry));
+              }
+            }
+            const pnpmDir = path.join(harness, "node_modules", ".pnpm");
+            if (isDir(pnpmDir)) {
+              for (const entry of fs.readdirSync(pnpmDir)) {
+                const nested = path.join(pnpmDir, entry, "node_modules", "@deepseek-ai");
+                if (!isDir(nested)) continue;
+                for (const pkg of fs.readdirSync(nested)) {
+                  linkPkg(path.join(nested, pkg));
+                }
               }
             }
             console.log("staged host packages:", fs.readdirSync(dest).length);
