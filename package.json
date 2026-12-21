@@ -1,6 +1,6 @@
 {
   "name": "dsh-teams-x",
-  "version": "2.0.0-alpha.4",
+  "version": "2.0.0-alpha.5",
   "description": "TeamsX for DeepSeek Harness: durable multi-agent teams (captain, members, dependency-aware tasks, mailboxes) with an all-SVG activity panel. Native to dsh 0.3.0-rc.2.",
   "type": "module",
   "main": "lib/index.js",
