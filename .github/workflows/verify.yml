@@ -40,26 +40,61 @@ jobs:
 
       - name: Install plugin dependencies
         run: |
-          pnpm --version
-          pnpm install --no-frozen-lockfile
-          ls node_modules/@deepseek-ai/ | head -20
+          npm --version
+          npm ci --legacy-peer-deps
+
+      - name: Stage built host packages for host-resolver
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const root = process.cwd();
+            const harness = path.join(root, "deepseek-harness");
+            const dest = path.join(root, ".ci-host-node-modules", "@deepseek-ai");
+            fs.mkdirSync(dest, { recursive: true });
+            const linkPkg = (dir) => {
+              const pkgFile = path.join(dir, "package.json");
+              if (!fs.existsSync(pkgFile)) return;
+              const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
+              if (typeof pkg.name !== "string" || !pkg.name.startsWith("@deepseek-ai/")) return;
+              const target = path.join(dest, pkg.name.slice("@deepseek-ai/".length));
+              if (!fs.existsSync(target)) fs.symlinkSync(dir, target);
+            };
+            const walk = (dir, depth) => {
+              if (depth > 4 || !fs.existsSync(dir)) return;
+              linkPkg(dir);
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+                if (entry.isDirectory() || entry.isSymbolicLink()) walk(path.join(dir, entry.name), depth + 1);
+              }
+            };
+            walk(path.join(harness, "packages"), 0);
+            const scopeDir = path.join(harness, "node_modules", "@deepseek-ai");
+            if (fs.existsSync(scopeDir)) {
+              for (const entry of fs.readdirSync(scopeDir)) {
+                linkPkg(path.join(scopeDir, entry));
+              }
+            }
+            console.log("staged host packages:", fs.readdirSync(dest).length);
+          '
 
       - name: Build plugin (esbuild bundle + tsc types)
         run: node scripts/build.mjs
 
       # Runtime verification face: the bundles are exercised against the
-      # linked host libs. Typecheck is informational here — the full strict
-      # pass pins the patched harness checkout this plugin targets (local
-      # stack) and is part of the local `pnpm verify` gate.
+      # built host libs via host-resolver. Typecheck is informational here —
+      # the full strict pass pins the harness checkout this plugin targets.
       - name: Runtime verification (version + smoke + flow + functional + v2 + icons)
+        env:
+          DSH_HOST_NODE_MODULES: ${{ github.workspace }}/.ci-host-node-modules
         run: |
-          pnpm verify:version
-          pnpm smoke:client
-          pnpm verify:flow
-          pnpm test:functional
-          pnpm test:v2
-          pnpm verify:icons
+          npm run verify:version
+          npm run smoke:client
+          npm run verify:flow
+          npm run test:functional
+          npm run test:v2
+          npm run verify:icons
 
       - name: Typecheck against upstream harness types (informational)
         continue-on-error: true
-        run: pnpm typecheck
+        run: npm run typecheck
