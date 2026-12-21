@@ -105,6 +105,7 @@ jobs:
       - name: Runtime verification (version + smoke + flow + functional + v2 + icons)
         env:
           DSH_HOST_NODE_MODULES: ${{ github.workspace }}/.ci-host-node-modules
+          NODE_PATH: ${{ github.workspace }}/.ci-host-node-modules
         run: |
           npm run verify:version
           npm run smoke:client
