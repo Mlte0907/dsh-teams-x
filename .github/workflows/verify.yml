@@ -77,6 +77,7 @@ jobs:
               }
             };
             walk(path.join(harness, "packages"), 0);
+            walk(path.join(harness, "vendor"), 0);
             const scopeDir = path.join(harness, "node_modules", "@deepseek-ai");
             if (isDir(scopeDir)) {
               for (const entry of fs.readdirSync(scopeDir)) {
