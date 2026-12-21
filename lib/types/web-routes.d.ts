@@ -5,7 +5,7 @@ export interface WebRouteHost {
     register(route: {
         kind: 'exact' | 'prefix';
         path: string;
-        handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+        handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>;
     }): () => void;
 }
 /**
@@ -16,9 +16,11 @@ export interface WebRouteHost {
  */
 export type BrowserRequestGate = Pick<HostConnectionService, 'admit'>;
 /**
- * Raw WebServer routes do not inherit Connection's authentication fence, so
- * every route wraps the handler with an explicit gate. Missing/disposing
- * Connection is an assembly failure, never an invitation to expose workspace
- * state or accept plan mutations.
+ * Raw WebServer routes do not inherit Connection's authentication fence on
+ * older hosts (0.3.0-rc.2), so every route wraps the handler with an explicit
+ * gate. On 0.3.0-rc.4+, `dsh-web-server` authorizes before invoking the route
+ * and passes the admitted `peer` as the third handler argument; reusing it
+ * avoids redundant `admit()` calls and catches unexpected throws so the host
+ * does not turn them into a bare HTTP 400.
  */
-export declare function authenticatedWebRoutes(server: WebRouteHost, connection: () => BrowserRequestGate | undefined): WebRouteHost;
+export declare function authenticatedWebRoutes(server: WebRouteHost, connection: () => BrowserRequestGate | undefined, onError?: (error: unknown) => void): WebRouteHost;

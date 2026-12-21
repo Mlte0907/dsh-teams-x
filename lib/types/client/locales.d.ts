@@ -166,6 +166,19 @@ export declare const zh: {
     'role.data': string;
     'command.panelUnavailable': string;
     'command.hintDismiss': string;
+    'v1.tab.tasks': string;
+    'v1.tab.roster': string;
+    'v1.tab.timeline': string;
+    'v1.kpi.tasks': string;
+    'v1.kpi.active': string;
+    'v1.kpi.tokens': string;
+    'v1.kpi.unread': string;
+    'v1.dag.dep': string;
+    'v1.dag.repair': string;
+    'v1.dag.hint': string;
+    'v1.member.openTrace': string;
+    'v1.plan.edit': string;
+    'v1.plan.closeEdit': string;
 };
 /** Locale keys are derived from the zh dictionary so a missing key is a compile error in en. */
 export type TeamsXLocaleKey = keyof typeof zh;

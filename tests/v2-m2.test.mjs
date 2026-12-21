@@ -591,3 +591,102 @@ test('preset linkage: add_member and profile forward agentPreset on spawn and re
     await rm(ws, { recursive: true, force: true })
   }
 })
+
+test('authenticatedWebRoutes: reuses host peer, maps admit throws to 503, and maps handler throws to 500', async () => {
+  const { authenticatedWebRoutes } = await import('../lib/web-routes.js')
+
+  const makeRes = () => ({
+    statusCode: 200,
+    headers: undefined,
+    headersSent: false,
+    body: '',
+    writeHead(status, headers) {
+      this.statusCode = status
+      this.headers = headers
+      this.headersSent = true
+    },
+    end(body = '') {
+      this.body = String(body)
+    },
+  })
+
+  const registered = new Map()
+  const server = {
+    register(route) {
+      registered.set(route.path, route)
+      return () => { registered.delete(route.path) }
+    },
+  }
+  const errors = []
+
+  // 1. Host already supplied an admitted peer (0.3.0-rc.4+): must skip gate.admit even if connection is absent.
+  let admitCalled = 0
+  const withMissingConn = authenticatedWebRoutes(
+    server,
+    () => undefined,
+    (err) => errors.push(err),
+  )
+  withMissingConn.register({
+    kind: 'exact',
+    path: '/ok-with-peer',
+    handler(_req, res, peer) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ peerId: peer?.id }))
+    },
+  })
+  const resPeer = makeRes()
+  await registered.get('/ok-with-peer').handler(
+    { method: 'GET', url: '/ok-with-peer', headers: {} },
+    resPeer,
+    { id: 'peer-1', principal: { kind: 'owner' } },
+  )
+  assert.equal(resPeer.statusCode, 200)
+  assert.equal(JSON.parse(resPeer.body).peerId, 'peer-1')
+  assert.equal(admitCalled, 0)
+
+  // 2. No peer and gate.admit throws: must return 503 JSON instead of propagating (which host turns into 400).
+  const withThrowingGate = authenticatedWebRoutes(
+    server,
+    () => ({
+      admit() {
+        admitCalled += 1
+        throw new Error('admit boom')
+      },
+    }),
+    (err) => errors.push(err),
+  )
+  withThrowingGate.register({
+    kind: 'exact',
+    path: '/admit-throws',
+    handler(_req, res) {
+      res.writeHead(200)
+      res.end('should not run')
+    },
+  })
+  const resAdmit = makeRes()
+  await registered.get('/admit-throws').handler(
+    { method: 'GET', url: '/admit-throws', headers: {} },
+    resAdmit,
+  )
+  assert.equal(admitCalled, 1)
+  assert.equal(resAdmit.statusCode, 503)
+  assert.match(resAdmit.body, /authentication unavailable/)
+
+  // 3. Inner handler throws unexpectedly: must return 500 JSON instead of propagating.
+  withMissingConn.register({
+    kind: 'exact',
+    path: '/handler-throws',
+    handler() {
+      throw new Error('handler boom')
+    },
+  })
+  const resThrow = makeRes()
+  await registered.get('/handler-throws').handler(
+    { method: 'GET', url: '/handler-throws', headers: {} },
+    resThrow,
+    { id: 'peer-1', principal: { kind: 'owner' } },
+  )
+  assert.equal(resThrow.statusCode, 500)
+  assert.match(resThrow.body, /internal route error/)
+  assert.equal(errors.length, 2)
+})

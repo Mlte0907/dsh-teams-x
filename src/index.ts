@@ -242,7 +242,11 @@ export function apply(ctx: Context, config: Config): void {
     const rawWebServer = (ctx.get(WEB_SERVER_KEYS[0]) ?? ctx.get(WEB_SERVER_KEYS[1])) as WebRouteHost | undefined
     const workspaceRegistry = (ctx.get(WORKSPACE_KEYS[0]) ?? ctx.get(WORKSPACE_KEYS[1])) as WorkspaceRegistry | undefined
     if (rawWebServer === undefined || workspaceRegistry === undefined) return
-    const webServer = authenticatedWebRoutes(rawWebServer, () => ctx.get('connection') as BrowserRequestGate | undefined)
+    const webServer = authenticatedWebRoutes(
+      rawWebServer,
+      () => ctx.get('connection') as BrowserRequestGate | undefined,
+      (error) => ctx.logger?.warn?.(`teams-x: web route error: ${String(error)}`),
+    )
     webRegistered = true
 
     // Activity panel data route: the browser panel polls this for team
@@ -270,7 +274,7 @@ export function apply(ctx: Context, config: Config): void {
         } catch (error: unknown) {
           // A poll must never surface as an unhandled rejection from a route
           // handler; answer 500 so the panel can show a recoverable error.
-          ctx.logger.warn(`teams-x: activity route failed: ${String(error)}`)
+          ctx.logger?.warn?.(`teams-x: activity route failed: ${String(error)}`)
           res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ error: 'failed to collect team activity' }))
         }
@@ -326,7 +330,7 @@ export function apply(ctx: Context, config: Config): void {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify(result))
         } catch (error: unknown) {
-          ctx.logger.warn(`teams-x: halt failed for ${teamId}: ${String(error)}`)
+          ctx.logger?.warn?.(`teams-x: halt failed for ${teamId}: ${String(error)}`)
           res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ error: 'failed to stop the team' }))
         }
@@ -392,7 +396,7 @@ export function apply(ctx: Context, config: Config): void {
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ ok: true, memberName, note: 'interrupt requested; the open attempt stays parked' }))
         } catch (error: unknown) {
-          ctx.logger.warn(`teams-x: pause failed for ${memberName}: ${String(error)}`)
+          ctx.logger?.warn?.(`teams-x: pause failed for ${memberName}: ${String(error)}`)
           res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ error: 'failed to pause the member' }))
         }
@@ -483,7 +487,7 @@ export function apply(ctx: Context, config: Config): void {
           }
           throw new Error(`unknown plan action "${action}"`)
         } catch (error: unknown) {
-          ctx.logger.warn(`teams-x: plan ${action} failed for ${teamId}: ${String(error)}`)
+          ctx.logger?.warn?.(`teams-x: plan ${action} failed for ${teamId}: ${String(error)}`)
           res.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           res.end(JSON.stringify({ error: error instanceof Error ? error.message : 'plan action failed' }))
         }
