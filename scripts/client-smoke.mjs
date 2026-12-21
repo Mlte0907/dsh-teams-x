@@ -37,7 +37,7 @@ const externals = {
   'react/jsx-runtime': require('react/jsx-runtime'),
   'react-dom': optionalExternal('react-dom'),
   'react-dom/client': optionalExternal('react-dom/client'),
-  '@deepseek-ai/cordis': require('@deepseek-ai/cordis'),
+  '@deepseek-ai/cordis': optionalExternal('@deepseek-ai/cordis'),
 }
 const moduleRequire = (id) => {
   if (id in externals) return externals[id]
