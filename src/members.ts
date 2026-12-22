@@ -18,7 +18,10 @@ import { foldSubagentDescriptor, SubagentError } from '@deepseek-ai/dsh-subagent
 import { createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { deliverToChild, forgetActivation, sessionOwnEvents, trackActivation } from './compat.ts'
 import { formatMemoryHintsForPersona } from './memory-bridge.ts'
 import { TEAMS_X_RELAY_SOURCE } from './message-source.ts'
@@ -87,11 +90,115 @@ export interface MemberLlmSelection {
 export interface MemberLlmSelectionRequest {
   provider?: string
   model?: string
+  /** Optional AgentX/DSH preset id used to infer a preset-specific model route when provider/model are omitted. */
+  preset?: string
   /** Plugin-level member model default. */
   defaultModel?: string
   /** Explicit reasoning effort; "default" selects the target model's default effort. */
   reasoningEffort?: string
   fallback?: { provider: string; model: string }
+}
+
+function stripYamlScalar(raw: string): string {
+  const withoutComment = raw.replace(/\s+#.*$/, '').trim()
+  if ((withoutComment.startsWith('"') && withoutComment.endsWith('"'))
+    || (withoutComment.startsWith("'") && withoutComment.endsWith("'"))) {
+    return withoutComment.slice(1, -1).trim()
+  }
+  return withoutComment
+}
+
+/**
+ * Parse the `agentOptions` provider/model bound to a given `agentPreset` inside
+ * `dsh-agent-x`'s `agentx-orchestrator.patch.yml`. Pure helper for unit tests.
+ */
+export function parseAgentXPresetRoute(
+  yamlText: string,
+  presetId: string,
+): { provider: string; model: string } | undefined {
+  const target = presetId.trim()
+  if (target === '') return undefined
+  const lines = yamlText.split(/\r?\n/)
+  const presetRe = /^(\s*)agentPreset:\s*(.+)$/
+  const aoRe = /^(\s*)agentOptions:\s*(?:#.*)?$/
+  const listHeaderRe = /^\s*-\s+id:/
+  const providerRe = /^\s+provider:\s*(.+)$/
+  const modelRe = /^\s+model:\s*(.+)$/
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    const match = presetRe.exec(line)
+    if (!match) continue
+    const value = stripYamlScalar(match[2]!)
+    if (value !== target) continue
+    const baseIndent = match[1]!.length
+
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!
+      if (next.trim() === '' || next.trim().startsWith('#')) continue
+      const indent = /^\s*/.exec(next)![0].length
+      if (indent < baseIndent || (indent <= baseIndent && listHeaderRe.test(next))) break
+      const aoMatch = aoRe.exec(next)
+      if (!aoMatch) continue
+      const aoIndent = aoMatch[1]!.length
+      let provider: string | undefined
+      let model: string | undefined
+      for (let k = j + 1; k < lines.length; k++) {
+        const sub = lines[k]!
+        if (sub.trim() === '' || sub.trim().startsWith('#')) continue
+        const subIndent = /^\s*/.exec(sub)![0].length
+        if (subIndent <= aoIndent) break
+        const pm = providerRe.exec(sub)
+        if (pm) provider = stripYamlScalar(pm[1]!)
+        const mm = modelRe.exec(sub)
+        if (mm) model = stripYamlScalar(mm[1]!)
+      }
+      if (provider && model) return { provider, model }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Resolve an AgentX preset's configured model route from the installed
+ * `dsh-agent-x` package (or an explicit `patchPath` for testing).
+ */
+export function resolveAgentXPresetRoute(
+  presetId: string,
+  options?: { patchPath?: string },
+): { provider: string; model: string } | undefined {
+  const target = presetId.trim()
+  if (target === '') return undefined
+
+  const candidates: string[] = []
+  if (options?.patchPath) {
+    candidates.push(options.patchPath)
+  } else {
+    try {
+      const req = createRequire(import.meta.url)
+      candidates.push(req.resolve('dsh-agent-x/presets/agentx-orchestrator.patch.yml'))
+    } catch {
+      // Optional peer plugin not resolvable via package exports.
+    }
+    try {
+      candidates.push(
+        resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dsh-agent-x', 'presets', 'agentx-orchestrator.patch.yml'),
+      )
+    } catch {
+      // Ignore path resolution errors.
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const text = readFileSync(candidate, 'utf8')
+      const route = parseAgentXPresetRoute(text, target)
+      if (route !== undefined) return route
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return undefined
 }
 
 /** Process-local bridge between spawn admission and synchronous child setup. */
@@ -249,11 +356,15 @@ export async function resolveMemberLlmSelection(
     throw new Error('an explicit member LLM provider requires an explicit member model')
   }
 
+  const presetId = request.preset?.trim()
+  const presetRoute = explicitProvider === undefined && explicitModel === undefined && presetId
+    ? resolveAgentXPresetRoute(presetId)
+    : undefined
   const current = captain.session.requestHeader()?.config
   const currentProvider = current?.provider ?? captain.options.provider
   const currentModel = current?.model ?? captain.options.model
-  const provider = explicitProvider ?? currentProvider
-  const model = explicitModel ?? defaultModel ?? currentModel
+  const provider = explicitProvider ?? presetRoute?.provider ?? currentProvider
+  const model = explicitModel ?? presetRoute?.model ?? defaultModel ?? currentModel
   if (provider === undefined || model === undefined) {
     throw new Error('cannot resolve the member LLM route from the current captain session')
   }
@@ -379,8 +490,9 @@ export function installMemberSelectionRuntime(
     let selection = pending.get(key)
     if (selection === undefined) {
       selection = selectionFromMember(durableMember)
-      if (selection !== undefined
-        && (descriptor.agentProvider !== durableMember?.provider || descriptor.agentModel !== durableMember?.model)) {
+      const providerMismatch = descriptor.agentProvider !== undefined && descriptor.agentProvider !== durableMember?.provider
+      const modelMismatch = descriptor.agentModel !== undefined && descriptor.agentModel !== durableMember?.model
+      if (selection !== undefined && (providerMismatch || modelMismatch)) {
         // Never throw from an event listener: a mismatch must not take down
         // the session start that every other listener depends on.
         ctx.logger.warn(
@@ -725,7 +837,7 @@ export function memberWelcome(team: TeamState, memberName: string): string {
   )).length
   return `You have joined the team "${team.name}" as a member. Wait for an automatic assignment or a captain message.
 Current team status: ${team.tasks.length} task(s), ${assigned} pending task(s) assigned to you.
-Do not start work until the scheduler or captain assigns a task in this turn.`
+Do not call any tools, do not inspect files or team status, and do not start any preparation work in this turn. Reply with a brief acknowledgment and wait idle until the scheduler or captain assigns a task.`
 }
 
 /**

@@ -513,6 +513,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           const selection = await resolveMemberLlmSelection(ctx, captain, {
             provider: mutation.provider,
             model: mutation.model,
+            preset: member.preset,
             reasoningEffort: trimmedOptional(mutation.reasoningEffort),
             fallback: member.fallback,
           }, signal)
@@ -604,6 +605,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
           const selection = await resolveMemberLlmSelection(ctx, captain, {
             provider: member.provider,
             model: member.model,
+            preset: member.preset,
             defaultModel: config.memberModel,
             reasoningEffort: member.reasoningEffort,
             fallback: member.fallback ?? config.fallback,
@@ -1028,6 +1030,7 @@ export function createTeamsXOperations(ctx: Context, config: ToolsConfig): Teams
         const selection = await resolveMemberLlmSelection(ctx, captain, {
           provider: args.provider,
           model: args.model,
+          preset,
           defaultModel: config.memberModel,
           reasoningEffort: args.reasoning_effort,
           fallback: config.fallback,

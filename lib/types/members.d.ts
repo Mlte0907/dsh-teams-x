@@ -48,6 +48,8 @@ export interface MemberLlmSelection {
 export interface MemberLlmSelectionRequest {
     provider?: string;
     model?: string;
+    /** Optional AgentX/DSH preset id used to infer a preset-specific model route when provider/model are omitted. */
+    preset?: string;
     /** Plugin-level member model default. */
     defaultModel?: string;
     /** Explicit reasoning effort; "default" selects the target model's default effort. */
@@ -57,6 +59,24 @@ export interface MemberLlmSelectionRequest {
         model: string;
     };
 }
+/**
+ * Parse the `agentOptions` provider/model bound to a given `agentPreset` inside
+ * `dsh-agent-x`'s `agentx-orchestrator.patch.yml`. Pure helper for unit tests.
+ */
+export declare function parseAgentXPresetRoute(yamlText: string, presetId: string): {
+    provider: string;
+    model: string;
+} | undefined;
+/**
+ * Resolve an AgentX preset's configured model route from the installed
+ * `dsh-agent-x` package (or an explicit `patchPath` for testing).
+ */
+export declare function resolveAgentXPresetRoute(presetId: string, options?: {
+    patchPath?: string;
+}): {
+    provider: string;
+    model: string;
+} | undefined;
 /** Process-local bridge between spawn admission and synchronous child setup. */
 export interface MemberSelectionRuntime {
     /** Make one selection visible while Harness materializes the fresh child. */
