@@ -570,12 +570,17 @@ export function installMemberSelectionRuntime(
     }
     const fallback = selection.fallback
     let switched = false
-    const disposeFallback = childCtx.on('agent/request-error', async (payload, next) => {
-      if (payload.agent.id !== child.id || payload.signal.aborted) return next()
+    const handleRequestFailure = async (
+      agentId: SessionId,
+      signal: AbortSignal,
+      failureCode: string,
+      next: () => unknown,
+    ): Promise<unknown> => {
+      if (agentId !== child.id || signal.aborted) return next()
       const transition = selectFallbackRoute(
         child.model.current() ?? { provider: selection.provider, model: selection.model },
         fallback,
-        payload.failure.code,
+        failureCode,
         switched,
       )
       if (fallback !== undefined && transition.retry) {
@@ -591,13 +596,21 @@ export function installMemberSelectionRuntime(
         await updateFallbackState(stateRoot, teamId, memberName, fallback).catch((error: unknown) => {
           ctx.logger.warn(`teams-x: failed to persist fallback route: ${String(error)}`)
         })
-        ctx.logger.warn(`teams-x: member ${child.id} switching to fallback ${fallback.provider}/${fallback.model} after ${payload.failure.code}`)
+        ctx.logger.warn(`teams-x: member ${child.id} switching to fallback ${fallback.provider}/${fallback.model} after ${failureCode}`)
         return { kind: 'retry' as const }
       }
       return next()
+    }
+    const disposeFallbackFinish = childCtx.on('agent/request-finish', async (payload, next) => {
+      if (payload.reason?.kind !== 'error' || !payload.reason.failure?.code) return next()
+      return handleRequestFailure(payload.agent.id, payload.signal, payload.reason.failure.code, next)
     })
+    const disposeFallbackError = childCtx.on('agent/request-error', async (payload, next) => (
+      handleRequestFailure(payload.agent.id, payload.signal, payload.failure.code, next)
+    ))
     installed.set(child.id, () => {
-      disposeFallback()
+      disposeFallbackFinish()
+      disposeFallbackError()
       disposeSelection()
       disposeFailure()
     })

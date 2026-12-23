@@ -26,6 +26,18 @@ declare module '@deepseek-ai/cordis' {
       payload: { agent: import('@deepseek-ai/dsh-agent').Agent; signal: AbortSignal; failure: { code: string; message: string } },
       next: () => unknown,
     ): unknown
+    'agent/request-finish'(
+      payload: {
+        agent: import('@deepseek-ai/dsh-agent').Agent
+        turn: number
+        step: number
+        signal: AbortSignal
+        reason:
+          | { readonly kind: 'error' | 'aborted'; readonly failure: { readonly code: string; readonly message: string } }
+          | { readonly kind: string; readonly failure?: { readonly code: string; readonly message: string } }
+      },
+      next: () => unknown,
+    ): unknown
     'internal/service'(name: string): void
     [event: string]: (...args: any[]) => unknown
   }
