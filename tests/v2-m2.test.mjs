@@ -531,6 +531,63 @@ test('W5: /halt rejects oversized body with 413 and /state returns 500 on collec
   }
 })
 
+test('W5: /state resolves 0.4.0 environment roots and degrades on environment lookup errors', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'teamsx-v2-routes-env-'))
+  try {
+    const makeReq = (method, url) => {
+      const req = new EventEmitter()
+      req.method = method
+      req.url = url
+      req.headers = {}
+      req.socket = { destroyed: false }
+      return req
+    }
+    const makeRes = () => {
+      const res = { statusCode: undefined, headers: undefined, body: '' }
+      res.writeHead = (status, headers) => { res.statusCode = status; res.headers = headers; return res }
+      res.end = (body = '') => { res.body = String(body) }
+      return res
+    }
+    const stateRoute = (h) => {
+      const found = h.routes.find((candidate) => candidate.path === '/plugins/dsh-teams-x/state')
+      assert.ok(found, 'expected /plugins/dsh-teams-x/state route to be registered')
+      return found
+    }
+
+    // 0.4.0 shape: workspace has no `path`; directories live in its default
+    // environment resources.
+    const h0 = makeHarness(ws)
+    h0.workspaceRegistry.list = () => [{ title: 'ws', defaultEnvironmentId: 'env-1' }]
+    h0.workspaceRegistry.environments = {
+      require: (id) => ({ id, resources: [{ kind: 'dir', path: ws }] }),
+    }
+    indexMod.apply(h0.ctx, { stateDir: '.teams-x', memberProvider: 'mock-spawn' })
+    const res0 = makeRes()
+    await stateRoute(h0).handler(makeReq('GET', '/plugins/dsh-teams-x/state'), res0)
+    assert.equal(res0.statusCode, 200)
+    assert.match(res0.body, /"teams":/)
+
+    // If the environment lookup fails, the workspace is skipped with a warning
+    // instead of turning the poll into HTTP 500.
+    const h1 = makeHarness(ws)
+    h1.workspaceRegistry.list = () => [{ title: 'ws', defaultEnvironmentId: 'env-1' }]
+    h1.workspaceRegistry.environments = {
+      require: () => { throw new Error('missing environment') },
+    }
+    indexMod.apply(h1.ctx, { stateDir: '.teams-x', memberProvider: 'mock-spawn' })
+    const res1 = makeRes()
+    await stateRoute(h1).handler(makeReq('GET', '/plugins/dsh-teams-x/state'), res1)
+    assert.equal(res1.statusCode, 200)
+    assert.equal(res1.body, '{"teams":[]}')
+    assert.ok(
+      h1.logs.warn.some((message) => message.includes('workspace roots failed')),
+      `expected a "workspace roots failed" warn, got: ${JSON.stringify(h1.logs.warn)}`,
+    )
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
 test('preset linkage: add_member and profile forward agentPreset on spawn and reject fork+preset', async () => {
   const ws = await mkdtemp(join(tmpdir(), 'teamsx-v2-preset-'))
   const stateRoot = join(ws, '.teams-x')

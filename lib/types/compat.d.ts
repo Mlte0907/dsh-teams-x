@@ -40,10 +40,24 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 /** Web-server service key candidates, newest first. */
 export declare const WEB_SERVER_KEYS: readonly ["webServer", "httpServer"];
 /** Workspace registry service key candidates, newest first. */
 export declare const WORKSPACE_KEYS: readonly ["workspaceRegistry", "workspace"];
+/** One workspace's TeamsX state root: display label plus absolute state directory. */
+export interface WorkspaceStateRoot {
+    readonly workspace: string;
+    readonly stateRoot: string;
+}
+/**
+ * Resolve every workspace's TeamsX state root across host generations.
+ * dsh 0.3.x workspaces carried their directory as `workspace.path`; 0.4.0 moved
+ * directories into the default environment resources (`registry.environments`).
+ * A workspace whose directory cannot be resolved is skipped with a warning
+ * instead of failing the whole surface.
+ */
+export declare function workspaceStateRoots(registry: WorkspaceRegistry, stateDir: string, onWorkspaceError?: (workspace: string, error: unknown) => void): WorkspaceStateRoot[];
 /** Options accepted by both the old `followup` and new `sendMessage` paths. */
 export interface DeliveryOptions {
     readonly signal: AbortSignal;

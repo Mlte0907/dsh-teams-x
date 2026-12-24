@@ -41,11 +41,59 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
+import { join } from 'node:path'
 
 /** Web-server service key candidates, newest first. */
 export const WEB_SERVER_KEYS = ['webServer', 'httpServer'] as const
 /** Workspace registry service key candidates, newest first. */
 export const WORKSPACE_KEYS = ['workspaceRegistry', 'workspace'] as const
+
+/** One workspace's TeamsX state root: display label plus absolute state directory. */
+export interface WorkspaceStateRoot {
+  readonly workspace: string
+  readonly stateRoot: string
+}
+
+/**
+ * Resolve every workspace's TeamsX state root across host generations.
+ * dsh 0.3.x workspaces carried their directory as `workspace.path`; 0.4.0 moved
+ * directories into the default environment resources (`registry.environments`).
+ * A workspace whose directory cannot be resolved is skipped with a warning
+ * instead of failing the whole surface.
+ */
+export function workspaceStateRoots(
+  registry: WorkspaceRegistry,
+  stateDir: string,
+  onWorkspaceError?: (workspace: string, error: unknown) => void,
+): WorkspaceStateRoot[] {
+  const roots: WorkspaceStateRoot[] = []
+  for (const workspace of registry.list()) {
+    let directories: string[] = []
+    try {
+      const legacyPath = workspace.path
+      if (typeof legacyPath === 'string' && legacyPath !== '') {
+        directories = [legacyPath]
+      } else {
+        const environments = registry.environments
+        if (environments === undefined) {
+          throw new Error('workspace registry exposes neither workspace.path nor environments')
+        }
+        directories = environments.require(workspace.defaultEnvironmentId ?? '')
+          .resources
+          .filter((resource) => resource.kind === 'dir')
+          .map((resource) => resource.path)
+      }
+    } catch (error: unknown) {
+      onWorkspaceError?.(workspace.title, error)
+      continue
+    }
+    for (const directory of directories) {
+      roots.push({ workspace: workspace.title, stateRoot: join(directory, stateDir) })
+    }
+  }
+  return roots
+}
 
 /** Options accepted by both the old `followup` and new `sendMessage` paths. */
 export interface DeliveryOptions {

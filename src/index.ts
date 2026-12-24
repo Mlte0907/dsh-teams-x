@@ -33,7 +33,7 @@ import {
   type ToolsConfig,
 } from './tools/index.ts'
 import { interruptMember } from './members.ts'
-import { WEB_SERVER_KEYS, WORKSPACE_KEYS } from './compat.ts'
+import { WEB_SERVER_KEYS, WORKSPACE_KEYS, workspaceStateRoots } from './compat.ts'
 import { installKnownEventTypes } from './events.ts'
 import { join } from 'node:path'
 import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.ts'
@@ -257,10 +257,11 @@ export function apply(ctx: Context, config: Config): void {
       handler: async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://x')
         try {
-          const roots = workspaceRegistry.list().map((workspace) => ({
-            workspace: workspace.title,
-            stateRoot: join(workspace.path, resolved.stateDir),
-          }))
+          const roots = workspaceStateRoots(
+            workspaceRegistry,
+            resolved.stateDir,
+            (workspace, error) => ctx.logger?.warn?.(`teams-x: workspace roots failed for "${workspace}": ${String(error)}`),
+          )
           // ?archived=1 serves teams moved to archive/ (post-delete review).
           const snapshots = url.searchParams.get('archived') === '1'
             ? await collectArchivedTeamsActivity(ctx, roots)

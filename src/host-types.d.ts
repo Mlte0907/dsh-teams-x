@@ -420,13 +420,36 @@ declare module '@deepseek-ai/dsh-tools' {
 }
 
 declare module '@deepseek-ai/dsh-workspace' {
+  /** A directory resource of an environment (dsh 0.4.0+). */
+  export interface EnvironmentResource {
+    readonly kind: 'dir'
+    readonly path: string
+  }
+
+  /** One environment: the ordered directories a workspace's sessions use (dsh 0.4.0+). */
+  export interface Environment {
+    readonly id: string
+    readonly resources: readonly EnvironmentResource[]
+  }
+
+  /** The environment store (`registry.environments`, dsh 0.4.0+). */
+  export interface EnvironmentStore {
+    require(id: string): Environment
+    mainDirectory(id: string): string
+  }
+
   export interface WorkspaceEntry {
     readonly title: string
-    readonly path: string
+    /** dsh 0.3.x: the workspace directory. Absent on 0.4.0+ (moved into the environment). */
+    readonly path?: string
+    /** dsh 0.4.0+: identity of the default environment carrying the directories. */
+    readonly defaultEnvironmentId?: string
   }
 
   export interface WorkspaceRegistry {
     list(): readonly WorkspaceEntry[]
+    /** dsh 0.4.0+ only. */
+    readonly environments?: EnvironmentStore
   }
 }
 
